@@ -40,6 +40,8 @@ extern "C" {
 #include "expr_ir.h"
 
 #include "analysis.h"
+#include "bridge_family.h"
+#include "fixed_point.h"
 #include "expr_ir_ad.h"
 #include "cas_bridge.h"
 
@@ -172,6 +174,7 @@ const char *integrator_name(Integrator integrator) {
   return "unknown";
 }
 
+using dynsys::bridge::Family;
 struct AppState {
   arena_t system_arena{};
   bool arena_ready = false;
@@ -185,6 +188,7 @@ struct AppState {
     int derivative_index = -1;
     bool next_equation = false;
     int next_index = -1;
+    std::string map_rhs;
   };
 
   struct Param {
@@ -560,13 +564,15 @@ struct AppState {
    * can be explored as a 3D surface of stacked diagrams. */
   enum class BridgeMode { Classic, CurrentSystem, ProjectionSolid };
   BridgeMode bridge_mode = BridgeMode::ProjectionSolid;
-  /* Which polynomial family the projection-solid iterates: z^2+c (the classic
-   * Mandelbrot / logistic pairing) or z^3+c (the cubic Mandelbrot / cubic-map
-   * pairing). Both give one object whose footprint is that family's
-   * connectedness set and whose real-axis silhouette is its bifurcation
-   * cascade -- because the real map is the real restriction of the complex one. */
-  enum class BridgeFamily { Quadratic, Cubic, Sine };
-  BridgeFamily bridge_family = BridgeFamily::Quadratic;
+  Family bridge_family = Family::None;
+  bool julia_stack = false, linked_planes = false, slice_cloud = true, slice_orbits = true;
+  bool state_stack = false, real_section = false, single_attractor = false;
+  float attractor_slice = 0.7f;
+  float slice_re = -1.0f, slice_im = 0.0f;
+  GLuint plane_tex[2]{};
+  Family plane_family[2]{Family::None,Family::None};
+  std::complex<double> plane_parameter{};
+  std::vector<double> bridge_parameters;
   char bridge_param2[64] = "";     /* second swept parameter (z axis) */
   double bridge_p2_min = 0.0, bridge_p2_max = 1.0;
   int bridge_p2_slices = 24;       /* number of stacked diagrams along z */
@@ -626,6 +632,10 @@ struct AppState {
   bool scan_view_init = false;
   double scan_lyap_min = 0, scan_lyap_max = 0; /* observed range, for the legend */
 
+  dynsys::analysis::MapBranch map_branch;
+  std::string branch_parameter, branch_observable;
+  std::vector<double> branch_params;
+  bool show_map_branch = false;
   bool fixed_ready = false;
   State fixed_point{};
   double fixed_residual = 0.0;
@@ -1807,6 +1817,8 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
 
       /* commit the IFS system */
       app.mode = SystemMode::IFS;
+      app.bridge_family=Family::None;app.bridge_mode=AppState::BridgeMode::CurrentSystem;
+      app.bridge_built=false;app.map_branch={};
       app.ifs_map_exprs = std::move(map_exprs);
       app.state_names = {"x", "y"};
       app.params = std::move(ifs_params);
@@ -2173,6 +2185,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
     def.derivative_index = derivative_index;
     def.next_equation = next_index >= 0;
     def.next_index = next_index;
+    if (def.next_equation) def.map_rhs = rhs;
 
     if (derivative_index >= 0) {
       seen_derivatives[static_cast<size_t>(derivative_index)] = true;
@@ -2601,6 +2614,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
   app.bifurcation_points.clear();
   app.bifurcation_lyapunov.clear();
   app.bifurcation_period.clear();
+  app.map_branch={};
   app.bridge_built = false; app.bridge_cam_init = false;
   app.scene_fitted = false;   /* re-frame the 3D scene for the new system */
   app.bridge_point_count = 0;
@@ -2611,9 +2625,11 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
    * instead of always showing Mandelbrot/logistic. */
   {
     const int fam = bridge_family_for_system(app);
-    if (fam == 0) app.bridge_family = AppState::BridgeFamily::Quadratic;
-    else if (fam == 1) app.bridge_family = AppState::BridgeFamily::Cubic;
-    else if (fam == 2) app.bridge_family = AppState::BridgeFamily::Sine;
+    app.bridge_family = static_cast<Family>(fam);
+    app.slice_re = fam==(int)Family::Quadratic ? -1.f : (float)dynsys::bridge::center(app.bridge_family);
+    app.slice_im = 0;
+    app.julia_stack = app.linked_planes = app.real_section = false;
+    app.state_stack = app.single_attractor = false;
     if (fam < 0 && app.bridge_mode == AppState::BridgeMode::ProjectionSolid)
       app.bridge_mode = AppState::BridgeMode::CurrentSystem; /* no bridge -> lift loaded system */
     else if (fam >= 0)
@@ -2829,6 +2845,7 @@ domega = 0 - sin(theta)
     {"Newton fractal (z^3 - 1)", "Fractals", "# Newton's method for z^3 = 1, as a 2D map.\n# Three roots -> three basins with fractal boundaries.\n# Switch to the 'basins' view after loading.\nstate x, y\nmode = map\nview2d = -2, 2, -2, 2\n# z^2 = a + i b\nx_next = x - ( ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(x*x-y*y)) + ( x*(2*x*y) + y*(x*x-y*y) )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\ny_next = y - ( ( x*(2*x*y) + y*(x*x-y*y) )*(3*(x*x-y*y)) - ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\n", {0.5,0.5,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Complex quadratic (Mandelbrot/Julia)", "Fractals", "# z -> z^2 + c  (x+iy)^2 + (cx+i cy)\n# Fractal view: parameter space = Mandelbrot, state space = Julia.\nstate x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*x - y*y + cx\ny_next = 2*x*y + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Burning Ship fractal", "Fractals", "# Burning Ship: z -> (|Re z| + i|Im z|)^2 + c.\n# The absolute values break the symmetry and produce the famous 'ship'\n# silhouette with masts/antenna. Open the Fractal view (parameter space).\nstate x, y\nmode = map\nparam cx = 0 [-2.2, 1.2]\nparam cy = 0 [-2, 1]\nview2d = -2.2, 1.2, -2, 1\nx_next = abs(x)*abs(x) - abs(y)*abs(y) + cx\ny_next = 2*abs(x)*abs(y) + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
+    {"Multibrot (z^3 + c)", "Fractals", "state x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*(x*x-3*y*y)+cx\ny_next = y*(3*x*x-y*y)+cy\n", {0,0,0,0}, 1, 1, Integrator::RK4,1,0,0,0},
     {"Multibrot (z^4 + c)", "Fractals", "# Multibrot of degree 4: z -> z^4 + c. Higher powers add lobes to the\n# Mandelbrot set (degree d gives d-1 fold symmetry). Open the Fractal view.\n# z^4 = (x^2-y^2)^2 - (2xy)^2  +  i * 2(x^2-y^2)(2xy)\nstate x, y\nmode = map\nparam cx = 0 [-1.6, 1.6]\nparam cy = 0 [-1.6, 1.6]\nview2d = -1.6, 1.6, -1.6, 1.6\nx_next = (x*x - y*y)*(x*x - y*y) - (2*x*y)*(2*x*y) + cx\ny_next = 2*(x*x - y*y)*(2*x*y) + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Henon map 2D", "N-dimensional examples", "# Hénon map as a true 2D state\nstate x, y\nmode = map\nview2d = -1.5, 1.5, -0.5, 0.5\nparam a = 1.4 [0,2]\nparam b = 0.3 [0,1]\nplot3d = x, y, 0\nx_next = 1 - a * x * x + y\ny_next = b * x\nobserve radius = sqrt(x*x + y*y)\n", {0.1,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"4D coupled oscillator demo", "N-dimensional examples", "# Four-dimensional demo system\nstate x, y, z, w\nmode = ode\nintegrator = rk4\nparam a = 0.1 [0,1]\nplot3d = x, y, w\nobserve r4 = sqrt(x*x + y*y + z*z + w*w)\nsection = w\nsection_direction = positive\nsection_plot = x, z\ninitial x = 0.1\ninitial y = 0\ninitial z = 0\ninitial w = 0.2\ndx = y\ndy = 0 - x - a*y + z\ndz = w\ndw = 0 - z - a*w + x\n", {0.1,0.0,0.0,0}, 0.01, 3, Integrator::RK4,1.0f,0,0,0},
@@ -3452,55 +3469,14 @@ bool system_is_3d(const AppState &app) {
   return effective_dimension(app) >= 3 && app.state_names.size() >= 3;
 }
 
-/* Which projection-solid bridge family (if any) the CURRENTLY LOADED system
- * supports. The unified bridge is honest only when the loaded map is the real
- * restriction of an iterated complex polynomial (or c*sin z): then one complex
- * iteration produces a single object whose footprint is that family's
- * connectedness set and whose real-axis silhouette is its bifurcation diagram.
- *   - logistic / quadratic / complex-quadratic  -> Quadratic (z^2+c)
- *   - cubic map                                 -> Cubic (z^3+c)
- *   - sine map                                  -> Sine (c*sin z)
- *   - everything else (Henon, Lozi, Ikeda, tent, Gauss, gingerbread, standard,
- *     all ODE flows, phase-plane systems)       -> -1 (NO valid bridge)
- * Detection is by the loaded equations' signatures. */
 int bridge_family_for_system(const AppState &app) {
-  const char *s = app.system_input;
-  const int dim = effective_dimension(app);
-  const size_t nstate = app.state_names.size();
-
-  /* The complex-quadratic (Mandelbrot) system specifically: x_next = x^2-y^2+cx,
-   * y_next = 2xy + cy and NOTHING else. Other 2-D maps share the quadratic core
-   * but add linear state coupling -- Tinkerbell's "+ a*x + b*y", etc. Those are
-   * NOT the Mandelbrot system and have no unified bridge, so require the
-   * quadratic signatures AND the absence of extra linear state terms. */
-  if (app.mode == SystemMode::Map && nstate >= 2 &&
-      std::strstr(s, "x*x - y*y") && std::strstr(s, "2*x*y")) {
-    /* Linear state coupling like Tinkerbell's "+ a*x + b*y" / "+ c*x + d*y"
-     * marks a DIFFERENT 2-D map, not the Mandelbrot system. Look specifically
-     * for a parameter letter multiplying x or y (a..d * x|y). The Mandelbrot
-     * system only adds a bare parameter (cx, cy), never <param>*x. */
-    const bool has_linear_coupling =
-        std::strstr(s, "a*x") || std::strstr(s, "b*x") || std::strstr(s, "c*x") || std::strstr(s, "d*x") ||
-        std::strstr(s, "a*y") || std::strstr(s, "b*y") || std::strstr(s, "c*y") || std::strstr(s, "d*y") ||
-        std::strstr(s, "k*x") || std::strstr(s, "k*y");
-    if (!has_linear_coupling)
-      return 0; /* Quadratic (complex-quadratic / Mandelbrot) */
-  }
-
-  /* 1-D unimodal map families. These MUST be genuinely one-dimensional: a 2-D
-   * map that happens to contain sin( or x*x*x (Henon, Lozi, Ikeda, Tinkerbell,
-   * the standard map, ...) is NOT one of these and has no unified bridge. */
-  if (app.mode == SystemMode::Map && dim == 1 && nstate >= 1) {
-    /* logistic and its exact rescalings -> quadratic family */
-    if (std::strstr(s, "x * (1 - x)") || std::strstr(s, "x*(1 - x)") ||
-        std::strstr(s, "x * (1-x)")  || std::strstr(s, "x*(1-x)"))
-      return 0;
-    /* cubic map  x_next = a*x - x^3 */
-    if (std::strstr(s, "x - x*x*x") || std::strstr(s, "x*x*x"))
-      return 1;
-    /* sine map  x_next = r*sin(pi*x)  (1-D only) */
-    if (std::strstr(s, "sin("))
-      return 2;
+  if (app.mode == SystemMode::Map && app.state_names.size() <= 2 &&
+      !app.state_names.empty() && app.state_names[0]=="x" &&
+      (app.state_names.size()==1 || app.state_names[1]=="y")) {
+    std::string rhs[2];
+    for (const auto &d : app.definitions)
+      if (d.next_equation && d.next_index>=0 && d.next_index<2) rhs[d.next_index]=d.map_rhs;
+    return (int)dynsys::bridge::identify(rhs[0],rhs[1]);
   }
   return -1; /* no valid unified bridge for this system */
 }
@@ -3521,7 +3497,7 @@ const char *view_requirement(AppState::ActiveView v) {
     case AppState::ActiveView::Scene3D:     return "3-D systems (three state variables)";
     case AppState::ActiveView::Bifurcation: return "a system with at least one parameter";
     case AppState::ActiveView::Fractal:     return "a map: a parameter (parameter-space) or 2 state vars (state-space Julia)";
-    case AppState::ActiveView::Scene3DBridge: return "one 3D object whose two shadows are a fractal set and a bifurcation diagram (z^2+c / z^3+c), or the loaded system lifted into 3D";
+    case AppState::ActiveView::Scene3DBridge: return "parameter sweeps, critical orbits and Julia slices";
     case AppState::ActiveView::Basins:      return "2+ state variables (and ideally several attractors)";
     case AppState::ActiveView::ParamScan2D: return "at least two parameters";
     case AppState::ActiveView::Continuation: return "an ODE with a parameter (equilibrium tracing)";
@@ -4315,7 +4291,8 @@ void draw_fixed_point_marker(AppState &app, ImDrawList *draw, const PlotBounds &
       const double len = std::sqrt(sx * sx + sy * sy);
       if (len < 1e-9) continue;
       const double ux = sx / len, uy = sy / len;
-      const ImU32 dir_col = ev.first < 0.0 ? IM_COL32(120, 220, 135, 230)
+      const bool stable = app.mode==SystemMode::Map ? std::abs(ev.first)<1 : ev.first<0;
+      const ImU32 dir_col = stable ? IM_COL32(120, 220, 135, 230)
                                            : IM_COL32(255, 190, 80, 230);
       const ImVec2 a1(q.x + static_cast<float>(ux * ray_px),
                       q.y + static_cast<float>(uy * ray_px));
@@ -5376,8 +5353,7 @@ void render_fractal_background(AppState &app) {
       app.fractal_ymin -= ddy; app.fractal_ymax -= ddy;
       app.fractal_dirty = true;
     }
-    /* In Julia mode, right-drag picks the constant c from the plane and
-     * recomputes — a lovely way to explore the Mandelbrot/Julia link. */
+
   }
 
   /* (re)compute the image at a capped resolution. Two refinements for a
@@ -6212,6 +6188,8 @@ void build_bridge_geometry(AppState &app) {
     AppState::Param *p1 = find_param(app, app.bif_param);
     AppState::Param *p2 = find_param(app, app.bridge_param2);
     const size_t dim = app.state_names.size();
+    const bool stack = app.state_stack && app.mode==SystemMode::Map && dim>=2;
+    if(stack || p2==p1) p2=nullptr;
     if (p1 == nullptr || dim == 0) { app.bridge_point_count = 0; app.bridge_built = true; return; }
 
     /* observable: a state index if bif_observable names one, else state 0. */
@@ -6236,7 +6214,7 @@ void build_bridge_geometry(AppState &app) {
      * (For ODEs there's no escape fractal; the floor is skipped and only the
      * lifted diagram is drawn.) The floor is laid in the plane y=0, with the
      * bifurcation parameter mapped to the SAME wx() the diagram uses. */
-    if (app.bridge_show_mandelbrot && app.mode == SystemMode::Map) {
+    if (!stack && app.bridge_show_mandelbrot && app.mode == SystemMode::Map) {
       const int RES = std::max(80, app.bridge_mandel_res);
       const int fmaxit = 120;
       const double FR2 = 100.0;            /* escape radius^2 for the floor */
@@ -6309,7 +6287,8 @@ void build_bridge_geometry(AppState &app) {
       const double v = (zslices > 1) ? (double)zi / (zslices - 1) : 0.5;
       if (p2) { p2->value = app.bridge_p2_min + v * (app.bridge_p2_max - app.bridge_p2_min); }
       for (int xi = 0; xi < xslices; ++xi) {
-        const double u = (double)xi / (xslices - 1);
+        if(stack && app.single_attractor && xi>0) break;
+        const double u = stack && app.single_attractor ? app.attractor_slice : (double)xi/(xslices-1);
         p1->value = app.bif_start + u * (app.bif_end - app.bif_start);
         sync_param_values(app); /* IR reads param_values, not ->value */
         State s = app.start; resize_state(s, dim);
@@ -6333,7 +6312,9 @@ void build_bridge_geometry(AppState &app) {
             if (!std::isfinite(val)) break;
             if (val < obs_lo) obs_lo = val;
             if (val > obs_hi) obs_hi = val;
-            pts.push_back(Point{wx(u), (float)val, wz(v)});
+            const float depth = stack ? (float)state_at(s,obs_idx==0 ? 1 : 0) : wz(v);
+            if(!std::isfinite(depth) || !std::isfinite((float)val)) break;
+            pts.push_back(Point{wx(u), (float)val, depth});
             cols.push_back(0); cols.push_back(0); cols.push_back(0); /* recolored below */
           }
         } else {
@@ -6383,6 +6364,11 @@ void build_bridge_geometry(AppState &app) {
     /* rescale heights into a pleasing band and recolor by normalized height —
      * for the DIAGRAM points only (indices >= floor_count); the floor keeps
      * its y=0 and its blue/exterior coloring. */
+    if(stack && !pts.empty()) {
+      auto mm=std::minmax_element(pts.begin(),pts.end(),[](Point a,Point b){return a.z<b.z;});
+      double lo=mm.first->z, span=double(mm.second->z)-lo;
+      for(auto &p:pts) p.z=span>0?wz((p.z-lo)/span):0;
+    }
     const double span = (obs_hi > obs_lo) ? (obs_hi - obs_lo) : 1.0;
     for (size_t i = floor_count; i < pts.size(); ++i) {
       const double tnorm = (pts[i].y - obs_lo) / span; /* 0..1 */
@@ -6412,143 +6398,138 @@ void build_bridge_geometry(AppState &app) {
     return;
   }
 
-  /* =====================================================================
-   * PROJECTION-SOLID bridge.
-   *
-   * A SINGLE 3D point cloud whose two perpendicular 2D shadows are exactly
-   * the Mandelbrot set and the logistic bifurcation diagram.
-   *
-   *   X = c          the real/parameter axis, shared by both images
-   *                  (logistic r maps in by the conjugacy c = r/2 - r^2/4)
-   *   Z = im         imaginary part  -> the X-Z shadow is the Mandelbrot set
-   *   Y = x          attractor value -> the X-Y shadow is the bifurcation diagram
-   *
-   * For each slice at fixed c the cross-section is the Cartesian product
-   *     (Mandelbrot imaginary membership in Z)  x  (logistic attractor fiber in Y).
-   * Projecting that product onto X-Z collapses Y and recovers the set; onto
-   * X-Y collapses Z and recovers the cascade. So the one solid casts both
-   * pictures, and you rotate it freely to see how they belong to each other.
-   * ===================================================================== */
+  // In orbit mode depth is Im(c); in the Julia stack it is Im(z).
   if (app.bridge_mode == AppState::BridgeMode::ProjectionSolid) {
-    /* The unified construction (after thejoggeli/mandelbrot-logistic):
-     * iterate z -> z^2 + c over the WHOLE complex plane, X = Re(c), Z = Im(c).
-     * For each c IN the Mandelbrot set, take the orbit's periodic tail and plot
-     * every value it visits as a point at height  Y = -Re(z) * scale.
-     * This is ONE object from ONE computation:
-     *   - its shadow on X-Z (look down Y) is the Mandelbrot set (only in-set
-     *     points exist), and
-     *   - its shadow on X-Y (look down Z) is the bifurcation diagram: along the
-     *     real axis z^2+c is conjugate to the logistic map, so the orbit tail
-     *     traces the period-doubling cascade, and the off-axis orbits fill the
-     *     body that connects the set to the cascade.
-     * The Mandelbrot set and the logistic bifurcation are literally two
-     * projections of the same 3-D structure. */
-    const bool cubic = (app.bridge_family == AppState::BridgeFamily::Cubic);
-    const bool sine  = (app.bridge_family == AppState::BridgeFamily::Sine);
-    /* Box framing per family: quadratic set sits around c_re in [-2,0.25];
-     * cubic is disc-shaped about the origin (|c|<~1.5); the sine family
-     * c*sin(z) has its interesting parameter range along positive real c with
-     * a tall imaginary extent. */
-    const double pos_x = sine ? 1.9 : (cubic ? 0.0 : -1.0); /* center of the c-plane box */
-    const double pos_z = 0.0;
-    const double box_x = sine ? 3.6 : (cubic ? 3.2 : 4.0);
-    const double box_z = sine ? 5.0 : (cubic ? 3.2 : 2.0);
-    const double scale_y = sine ? 0.5 : (2.0 / 3.0);
-    /* world scale: map the c-box to ~50 world units (matches camera) */
-    const double WSCALE = sine ? 11.0 : (cubic ? 16.0 : 13.0);
-    auto W = [&](double v) { return (float)(v * WSCALE); };
-
-    const int density = std::max(60, app.bridge_mandel_res / 4); /* voxels per unit */
-    int nx = (int)(density * box_x); if (nx % 2 == 0) ++nx;
-    int nz = (int)(density * box_z); if (nz % 2 == 0) ++nz;
-    const double step_x = box_x / nx, step_z = box_z / nz;
-    const double off_x = pos_x - step_x * (nx - 1) * 0.5;
-    const double off_z = pos_z - step_z * (nz - 1) * 0.5;
-
-    const int max_iter = 4096;
-    /* The sine family is chaotic over much of its range and its bounded orbits
-     * run long, which would emit millions of points. Cap its tail length hard
-     * and subsample below so the cloud stays comparable to the polynomial
-     * families (~a few hundred k points). */
-    const int max_tail = sine ? std::min(96, std::max(48, app.bridge_bif_keep))
-                              : std::min(max_iter, std::max(64, app.bridge_bif_keep * 3));
-    const int emit_stride = sine ? 3 : 1;   /* keep every Nth voxel-orbit point */
-    /* Boundedness test. Quadratic/cubic: |z|>R diverges (escape radius). Sine:
-     * c*sin(z) sends orbits to i*infinity when they escape, so the right test
-     * is on |Im z| growing without bound, not |z|. */
-    const double esc2 = cubic ? 9.0 : 4.0;
-    const double sine_im_bail = 30.0;
-    std::vector<double> zre((size_t)max_iter);
-
-    for (int vx = 0; vx < nx; ++vx) {
-      for (int vz = 0; vz < nz; ++vz) {
-        const double c_re = off_x + vx * step_x;
-        const double c_im = off_z + vz * step_z;
-        /* sine orbits start from z=0.5 (a generic point); polynomial families
-         * start from the critical point z=0. */
-        double z_re = sine ? 0.5 : 0.0, z_im = 0.0;
-        bool in_set = true;
-        int iters = 0;
-        for (int i = 0; i < max_iter; ++i) {
-          const double a = z_re, b = z_im;
-          if (sine) {
-            /* c * sin(z), z=a+bi: sin(a+bi) = sin a cosh b + i cos a sinh b,
-             * then multiply by c = c_re + i c_im. */
-            const double sr = std::sin(a) * std::cosh(b);
-            const double si = std::cos(a) * std::sinh(b);
-            z_re = c_re * sr - c_im * si;
-            z_im = c_re * si + c_im * sr;
-            if (!std::isfinite(z_re) || std::fabs(z_im) > sine_im_bail) { in_set = false; break; }
-          } else if (cubic) {
-            /* z^3 + c, with z = a+bi:  z^3 = (a^3 - 3ab^2) + (3a^2 b - b^3) i */
-            z_re = a * a * a - 3.0 * a * b * b + c_re;
-            z_im = 3.0 * a * a * b - b * b * b + c_im;
-            if (z_re * z_re + z_im * z_im > esc2) { in_set = false; break; }
-          } else {
-            z_re = a * a - b * b + c_re;
-            z_im = 2 * a * b + c_im;
-            if (z_re * z_re + z_im * z_im > esc2) { in_set = false; break; }
+    const Family family = app.bridge_family;
+    const bool sine = family == Family::Sine;
+    const double pos_x = dynsys::bridge::center(family), pos_z = 0;
+    const double box_x = 4, box_z = family == Family::Quadratic ? 2 : 3.2;
+    const double scale_y = 2.0/3, WSCALE = 13;
+    auto W = [](double x){ return (float)(13*x); };
+    if (app.julia_stack) {
+      auto emit = [&](double a, std::complex<double> z, float r, float g, float b) {
+        pts.push_back(Point{W(a - pos_x), W(z.real()), W(z.imag())});
+        cols.insert(cols.end(), {r, g, b});
+      };
+      auto slice = [&](double a, bool selected) {
+        const std::complex<double> c(a, app.slice_im);
+        const int half = selected ? 48 : 25;
+        for (int j = -half; j <= half; ++j)
+          for (int i = -half; i <= half; ++i) {
+            std::complex<double> z(2. * i / half, 2. * j / half);
+            if (!dynsys::bridge::escape(family, z, c, 100))
+              emit(a, z, selected ? .38f : .08f, selected ? .90f : .25f, selected ? .92f : .38f);
           }
-          zre[(size_t)i] = z_re;
-          iters = i + 1;
+      };
+      if (app.slice_cloud) {
+        for (int i = 0; i < 33; ++i)
+          slice(pos_x - 2 + i / 8., false);
+        slice(app.slice_re, true);
+      }
+      if (app.slice_orbits)
+        for (int i = 0; i <= 640; ++i) {
+          const double a = pos_x - 2 + i / 160.;
+          const std::complex<double> c(a, app.slice_im);
+          auto z = dynsys::bridge::critical(family, c);
+          const double limit = dynsys::bridge::radius_squared(family, c);
+          for (int j = 0; j < 320; ++j) {
+            z = dynsys::bridge::step(family, z, c);
+            if (!(std::norm(z) <= limit))
+              break;
+            if (j >= 256)
+              emit(a, z, .9f, .42f, .08f);
+          }
         }
-        if (!in_set || iters < 2) continue;
+    } else {
+      const int density = std::max(60, app.bridge_mandel_res / 4); /* voxels per unit */
+      int nx = (int)(density * box_x);
+      if (nx % 2 == 0)
+        ++nx;
+      int nz = (int)(density * box_z);
+      if (nz % 2 == 0)
+        ++nz;
+      const double step_x = box_x / nx, step_z = box_z / nz;
+      const double off_x = pos_x - step_x * (nx - 1) * 0.5;
+      const double off_z = pos_z - step_z * (nz - 1) * 0.5;
 
-        /* find the periodic tail: walk back from the last value to the most
-         * recent exact repeat (the cycle), like the reference. Bounded by
-         * max_tail so dense periodic regions stay affordable. */
-        const int end = iters;
-        const int lo = std::max(0, end - max_tail);
-        int start = lo;
-        const double last = zre[(size_t)end - 1];
-        for (int j = end - 2; j >= lo; --j) {
-          if (zre[(size_t)j] == last) { start = j + 1; break; }
-        }
-        int tail = end - start;
-        if (tail < 1) { start = lo; tail = end - start; }
+      const int max_iter = 4096;
+      /* The sine family is chaotic over much of its range and its bounded orbits
+       * run long, which would emit millions of points. Cap its tail length hard
+       * and subsample below so the cloud stays comparable to the polynomial
+       * families (~a few hundred k points). */
+      const int max_tail = sine ? std::min(96, std::max(48, app.bridge_bif_keep))
+                                : std::min(max_iter, std::max(64, app.bridge_bif_keep * 3));
+      const int emit_stride = sine ? 3 : 1; /* keep every Nth voxel-orbit point */
+      std::vector<std::complex<double>> orbit((size_t)max_iter);
 
-        /* colour: by cycle length (period), brighter for short periods; the
-         * real axis (the logistic cascade) is emphasised slightly. */
-        float pr, pg, pb;
-        if (app.bridge_color_by_period) {
-          int per = tail; if (per < 1) per = 1; if (per > 64) per = 0;
-          bridge_detail::period_color(per, &pr, &pg, &pb);
-        } else {
-          const float g = std::min(1.0f, (float)tail / (float)max_tail);
-          pr = 0.5f + g; pg = g; pb = g;
-        }
-        const float fx = W(c_re), fz = W(c_im);
-        /* dim each point so additive blending accumulates to the right
-         * brightness where many orbit points overlap (rather than clipping). */
-        const float dim = 0.32f;
-        for (int j = start; j < end; j += emit_stride) {
-          const float fy = (float)(-zre[(size_t)j] * scale_y) * (float)WSCALE;
-          pts.push_back(Point{fx, fy, fz});
-          cols.push_back(pr * dim); cols.push_back(pg * dim); cols.push_back(pb * dim);
+      for (int vx = 0; vx < nx; ++vx) {
+        for (int vz = 0; vz < nz; ++vz) {
+          const double c_re = off_x + vx * step_x;
+          const double c_im = off_z + vz * step_z;
+          if (app.real_section && vz != nz / 2)
+            continue;
+          const std::complex<double> c(c_re, c_im);
+          auto z = dynsys::bridge::critical(family, c);
+          const double limit = dynsys::bridge::radius_squared(family, c);
+          bool in_set = true;
+          int iters = 0;
+          for (int i = 0; i < max_iter; ++i) {
+            z = dynsys::bridge::step(family, z, c);
+            if (!(std::norm(z) <= limit)) {
+              in_set = false;
+              break;
+            }
+            orbit[(size_t)i] = z;
+            iters = i + 1;
+          }
+          if (!in_set || iters < 2)
+            continue;
+
+          /* find the periodic tail: walk back from the last value to the most
+           * recent exact repeat (the cycle), like the reference. Bounded by
+           * max_tail so dense periodic regions stay affordable. */
+          const int end = iters;
+          const int lo = std::max(0, end - max_tail);
+          int start = lo;
+          const auto last = orbit[(size_t)end - 1];
+          for (int j = end - 2; j >= lo; --j) {
+            if (orbit[(size_t)j] == last) {
+              start = j + 1;
+              break;
+            }
+          }
+          int tail = end - start;
+          if (tail < 1) {
+            start = lo;
+            tail = end - start;
+          }
+
+          /* colour: by cycle length (period), brighter for short periods; the
+           * real axis (the logistic cascade) is emphasised slightly. */
+          float pr, pg, pb;
+          if (app.bridge_color_by_period) {
+            const int per = start != lo && tail <= 64 ? tail : 0;
+            bridge_detail::period_color(per, &pr, &pg, &pb);
+          } else {
+            const float g = std::min(1.0f, (float)tail / (float)max_tail);
+            pr = 0.5f + g;
+            pg = g;
+            pb = g;
+          }
+          const float fx = W(c_re), fz = W(c_im);
+          /* dim each point so additive blending accumulates to the right
+           * brightness where many orbit points overlap (rather than clipping). */
+          const float dim = 0.32f;
+          for (int j = start; j < end; j += emit_stride) {
+            const float fy = (float)(-orbit[(size_t)j].real() * scale_y) * (float)WSCALE;
+            pts.push_back(Point{fx, fy, fz});
+            cols.push_back(pr * dim);
+            cols.push_back(pg * dim);
+            cols.push_back(pb * dim);
+          }
         }
       }
     }
-
     app.bridge_point_count = (int)pts.size();
     if (pts.empty()) { app.bridge_built = true; return; }
     if (app.bridge_vao == 0) glGenVertexArrays(1, &app.bridge_vao);
@@ -6717,7 +6698,12 @@ void render_bridge_scene(AppState &app) {
   glViewport(0, 0, app.window_width, app.window_height);
   const float aspect = (float)app.window_width / std::max(1.0f, (float)app.window_height);
 
-  if (!app.bridge_built) build_bridge_geometry(app);
+  if(app.bridge_mode==AppState::BridgeMode::CurrentSystem && app.bridge_parameters!=app.param_values)
+    app.bridge_built=false;
+  if (!app.bridge_built) {
+    build_bridge_geometry(app);
+    app.bridge_parameters=app.param_values;
+  }
 
   /* Frame the geometry on first entry (or when it was just rebuilt for a new
    * mode). The point clouds span roughly +/-23 in X, 0..26 in Y, +/-17 in Z,
@@ -6728,21 +6714,19 @@ void render_bridge_scene(AppState &app) {
     app.bridge_cam_init = true;
     const bool proj = (app.bridge_mode == AppState::BridgeMode::ProjectionSolid);
     const bool classic = (app.bridge_mode == AppState::BridgeMode::Classic);
-    const bool cubic = (app.bridge_family == AppState::BridgeFamily::Cubic);
-    const bool sine  = (app.bridge_family == AppState::BridgeFamily::Sine);
     /* Projection-solid uses an orthographic camera so that looking down an axis
      * gives a TRUE 2D projection (the shadows ARE the two images). The other
      * modes use the normal perspective camera. */
-    app.orthographic_3d = proj;
+    app.orthographic_3d = proj || app.state_stack;
     app.zoom = 1.15f;
     app.camera_distance = 60.0f;
     app.center_z = 0.0f;
     app.angle_x = 26.0f;
     app.angle_y = -48.0f;
     if (proj) {
-      app.scene_scale = sine ? 1.05f : (cubic ? 0.55f : 0.62f);
-      app.center_x = sine ? -19.0f : (cubic ? 0.0f : 13.0f);
-      app.center_y = sine ? 1.0f : -1.0f;
+      app.scene_scale = 0.65f;
+      app.center_x = app.julia_stack ? 0 : (float)(-8*dynsys::bridge::center(app.bridge_family));
+      app.center_y = 0;
     } else if (classic) {
       /* side-by-side: Mandelbrot floor + vertical cascade, ~±22 world units. */
       app.scene_scale = 0.42f;
@@ -6854,7 +6838,10 @@ void render_bridge_scene(AppState &app) {
   if (app.bridge_mode == AppState::BridgeMode::CurrentSystem) {
     char hud[420];
     const char *obs = (app.bif_observable[0] != '\0') ? app.bif_observable : "x";
-    if (app.bridge_param2[0] != '\0')
+    if(app.state_stack && app.mode==SystemMode::Map && app.state_names.size()>=2)
+      std::snprintf(hud,sizeof(hud),"Attractor stack: %s, %s, %s | %d samples",app.bif_param,obs,
+                    app.state_names[obs==app.state_names[0]?1:0].c_str(),app.bridge_point_count);
+    else if (app.bridge_param2[0] != '\0')
       std::snprintf(hud, sizeof(hud),
                     "Bifurcation diagram in 3D — x: %s in [%.3g, %.3g],  height: %s,  z: %s in [%.3g, %.3g]  |  %d pts",
                     app.bif_param, app.bif_start, app.bif_end, obs,
@@ -6865,24 +6852,18 @@ void render_bridge_scene(AppState &app) {
                     app.bif_param, app.bif_start, app.bif_end, obs, app.bridge_point_count);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), hud);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
-                  "this system has NO unified fractal<->bifurcation bridge (only logistic/cubic/sine/Mandelbrot do), "
-                  "so this lifts its own bifurcation diagram into 3D instead.  drag: rotate   wheel: zoom");
+                  "Drag to rotate. Scroll to zoom.");
     if (app.bridge_point_count == 0)
       draw->AddText(ImVec2(14, 52), IM_COL32(255, 210, 120, 240),
                     "no points — check the x param name/range and observable in the Setup tab, then Rebuild bridge.");
   } else if (app.bridge_mode == AppState::BridgeMode::ProjectionSolid) {
-    const bool cubic = (app.bridge_family == AppState::BridgeFamily::Cubic);
-    const bool sine  = (app.bridge_family == AppState::BridgeFamily::Sine);
     char hud[384];
-    std::snprintf(hud, sizeof(hud),
-                  "3D bridge — ONE structure (iterate %s): footprint = %s, real-axis silhouette = %s  |  %d pts",
-                  sine ? "c*sin(z)" : (cubic ? "z^3+c" : "z^2+c"),
-                  sine ? "sine connectedness set" : (cubic ? "cubic Mandelbrot set" : "Mandelbrot set"),
-                  sine ? "sine-map bifurcation" : (cubic ? "cubic-map bifurcation" : "logistic bifurcation"),
-                  app.bridge_point_count);
+    std::snprintf(hud,sizeof(hud),"%s  |  %s  |  %d points",
+                  dynsys::bridge::name(app.bridge_family), app.julia_stack ?
+                  "Julia stack: Re(c), Re(z), Im(z)" : "Orbit cloud: Re(c), -Re(z), Im(c)",app.bridge_point_count);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), hud);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
-                  "look down the Y axis -> the set; down the Z axis -> the bifurcation diagram. self-contained (independent of the loaded system).  left-drag: rotate   right-drag: move   wheel: zoom");
+                  "Drag to rotate. Right-drag to pan. Scroll to zoom.");
   } else {
     draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235),
                   "3D bridge (side-by-side) — the Mandelbrot set is the floor, the logistic bifurcation is the vertical face, joined along the real axis (gold spine)");
@@ -6898,6 +6879,7 @@ void render_bridge_scene(AppState &app) {
  * fine structure of the period-doubling cascade is visible. The view
  * supports pan (left-drag) and zoom (wheel / +/-) over both axes, and
  * draws tick labels. The Lyapunov curve is overlaid with its own scale. */
+void trace_map_overlay(AppState &,const dynsys::analysis::FlipPoint *);
 void render_bifurcation_background(AppState &app) {
   const ImVec2 p0(0.0f, 0.0f);
   const float w = static_cast<float>(app.window_width);
@@ -7023,6 +7005,61 @@ void render_bifurcation_background(AppState &app) {
         draw->AddRectFilled(ImVec2(px, py), ImVec2(px + 1.6f, py + 1.6f),
                             IM_COL32(r, g, b, 255));
       }
+    }
+  }
+
+  if (app.mode == SystemMode::Map && app.show_map_branch && app.branch_parameter == app.bif_param &&
+      app.branch_observable == app.bif_observable && app.branch_params == app.param_values) {
+    auto state = std::find(app.state_names.begin(), app.state_names.end(), app.branch_observable);
+    if (state != app.state_names.end()) {
+      size_t axis = state - app.state_names.begin();
+      const auto &points = app.map_branch.points;
+      draw->PushClipRect(ImVec2(pad_l, pad_t), ImVec2(pad_l + plot_w, pad_t + plot_h), true);
+      for (size_t i = 1; i < points.size(); ++i) {
+        const auto &a = points[i - 1], &b = points[i];
+        if (b.radius >= 1 && (i / 3) % 2)
+          continue;
+        draw->AddLine(ImVec2(sx(a.p), sy(a.x[axis])), ImVec2(sx(b.p), sy(b.x[axis])),
+                      b.radius < 1 ? IM_COL32(105, 245, 166, 255) : IM_COL32(255, 132, 108, 255), 2);
+      }
+      auto hit = [&](ImVec2 q) { return over && std::hypot(q.x - io.MousePos.x, q.y - io.MousePos.y) < 8; };
+      bool followed_flip = false;
+      for (const auto &event : app.map_branch.flips) {
+        ImVec2 q(sx(event.p), sy(event.x));
+        draw->AddCircle(q, 6, IM_COL32(255, 218, 87, 255), 16, 2);
+        if (hit(q)) {
+          ImGui::SetTooltip("Flip: %s = %.7g, x = %.7g, multiplier = %.6g\nClick to follow period two.",
+                            app.bif_param, event.p, event.x, event.multiplier);
+          if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            trace_map_overlay(app, &event);
+            followed_flip = true;
+          }
+        }
+      }
+      const dynsys::analysis::MapSample *pick = nullptr;
+      double best = 8;
+      for (const auto &pair : app.map_branch.pairs)
+        for (double x : pair.x) {
+          ImVec2 q(sx(pair.p), sy(x));
+          draw->AddCircleFilled(q, 2, IM_COL32(248, 180, 255, 255));
+          const double dist = std::hypot(q.x - io.MousePos.x, q.y - io.MousePos.y);
+          if (over && dist < best) {
+            best = dist;
+            pick = &pair;
+          }
+        }
+      if (pick && !followed_flip && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        auto *p = find_param(app, app.branch_parameter);
+        if (p) {
+          p->value = pick->p;
+          sync_param_values(app);
+          set_state_at(app.start, 0, pick->x[0]);
+          reset_simulation(app);
+          app.paused = true;
+          app.active_view = AppState::ActiveView::Line1D;
+        }
+      }
+      draw->PopClipRect();
     }
   }
 
@@ -7639,52 +7676,6 @@ void export_poincare_csv(AppState &app) {
   app.analysis_message = std::string("exported Poincare CSV: ") + app.export_path;
 }
 
-bool solve_linear_system(std::vector<double> A, std::vector<double> b, std::vector<double> *x) {
-  const size_t n = b.size();
-  if (A.size() != n * n) return false;
-  std::vector<double> m(n * (n + 1), 0.0);
-  for (size_t r = 0; r < n; ++r) {
-    for (size_t c = 0; c < n; ++c) m[r * (n + 1) + c] = A[r * n + c];
-    m[r * (n + 1) + n] = b[r];
-  }
-  for (size_t col = 0; col < n; ++col) {
-    size_t pivot = col;
-    for (size_t r = col + 1; r < n; ++r) {
-      if (std::fabs(m[r * (n + 1) + col]) > std::fabs(m[pivot * (n + 1) + col])) pivot = r;
-    }
-    if (std::fabs(m[pivot * (n + 1) + col]) < 1e-12) return false;
-    if (pivot != col) {
-      for (size_t c = col; c <= n; ++c) std::swap(m[pivot * (n + 1) + c], m[col * (n + 1) + c]);
-    }
-    const double div = m[col * (n + 1) + col];
-    for (size_t c = col; c <= n; ++c) m[col * (n + 1) + c] /= div;
-    for (size_t r = 0; r < n; ++r) if (r != col) {
-      const double factor = m[r * (n + 1) + col];
-      for (size_t c = col; c <= n; ++c) m[r * (n + 1) + c] -= factor * m[col * (n + 1) + c];
-    }
-  }
-  x->assign(n, 0.0);
-  for (size_t r = 0; r < n; ++r) (*x)[r] = m[r * (n + 1) + n];
-  return true;
-}
-
-bool compute_jacobian(AppState &app, const State &s, std::vector<double> *J, char *err, size_t err_cap) {
-  const size_t n = app.state_names.size();
-  const double eps = 1e-5;
-  J->assign(n * n, 0.0);
-  for (size_t col = 0; col < n; ++col) {
-    State a = s, b = s;
-    set_state_at(a, col, state_at(a, col) + eps);
-    set_state_at(b, col, state_at(b, col) - eps);
-    State fa{}, fb{};
-    if (!eval_rhs(app, a, &fa, err, err_cap) || !eval_rhs(app, b, &fb, err, err_cap)) return false;
-    for (size_t row = 0; row < n; ++row) {
-      (*J)[row * n + col] = (state_at(fa, row) - state_at(fb, row)) / (2 * eps);
-    }
-  }
-  return true;
-}
-
 std::string classify_fixed_jacobian_2d(AppState &app) {
   app.fixed_eigenvalues.clear();
   const size_t n = app.state_names.size();
@@ -7812,53 +7803,69 @@ void trace_separatrices(AppState &app) {
   app.analysis_message = "traced local saddle separatrices";
 }
 
+using dynsys::analysis::Coordinates;
+
+bool evaluate_system(AppState &app, const Coordinates &x, Coordinates &out) {
+  State s = make_state_like(x.size(), app.current.t), next{};
+  for (size_t i = 0; i < x.size(); ++i)
+    set_state_at(s, i, x[i]);
+  char err[160]{};
+  bool ok = app.mode == SystemMode::Map ? step_map_state(app, s, &next, err, sizeof(err))
+                                        : eval_rhs(app, s, &next, err, sizeof(err));
+  if (!ok)
+    return false;
+  for (size_t i = 0; i < x.size(); ++i) {
+    out[i] = state_at(next, i);
+    if (!std::isfinite(out[i]))
+      return false;
+  }
+  return true;
+}
+
 void find_fixed_point(AppState &app) {
-  if (app.mode != SystemMode::ODE) {
-    app.analysis_message = "fixed-point Newton solver currently applies to ODE mode only";
+  app.fold_a_ready = false;
+  app.fixed_ready = app.fixed_general_ready = app.hopf_l1_ready = app.cas_eig_ready = false;
+  app.fixed_eigenvalues.clear();
+  app.fixed_jacobian.clear();
+  app.separatrix_curves.clear();
+  if (app.mode == SystemMode::IFS) {
+    app.analysis_message = "Select a map or ODE.";
     return;
   }
   const size_t n = app.state_names.size();
-  State s = app.current;
-  resize_state(s, n);
-  char err[256] = {0};
-  double residual = 0.0;
-  app.fixed_jacobian.clear();
-  for (int iter = 0; iter < 40; ++iter) {
-    State f{};
-    if (!eval_rhs(app, s, &f, err, sizeof(err))) { app.analysis_message = err; return; }
-    double residual2 = 0.0;
-    for (size_t i = 0; i < n; ++i) residual2 += state_at(f, i) * state_at(f, i);
-    residual = std::sqrt(residual2);
-    /* Keep the latest Jacobian — also serves as the final one if we
-     * exit via convergence or step-size below. */
-    if (!compute_jacobian(app, s, &app.fixed_jacobian, err, sizeof(err))) {
-      app.analysis_message = err; return;
-    }
-    if (residual < 1e-9) break;
-    std::vector<double> rhs(n, 0.0);
-    for (size_t i = 0; i < n; ++i) rhs[i] = -state_at(f, i);
-    std::vector<double> delta;
-    if (!solve_linear_system(app.fixed_jacobian, rhs, &delta)) {
-      app.analysis_message = "Newton solve failed: singular Jacobian"; return;
-    }
-    double delta2 = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-      set_state_at(s, i, state_at(s, i) + delta[i]);
-      delta2 += delta[i] * delta[i];
-    }
-    if (std::sqrt(delta2) < 1e-10) {
-      /* Re-evaluate Jacobian at the converged point so it
-       * matches the reported `fixed_point` exactly. */
-      if (!compute_jacobian(app, s, &app.fixed_jacobian, err, sizeof(err))) {
-        app.analysis_message = err; return;
-      }
-      break;
-    }
+  Coordinates seed(n);
+  for (size_t i = 0; i < n; ++i)
+    seed[i] = state_at(app.current, i);
+  auto r = dynsys::analysis::correct_fixed([&](auto &x, auto &out) { return evaluate_system(app, x, out); },
+                                           seed, app.mode == SystemMode::Map);
+  if (!r.converged) {
+    app.analysis_message = "Newton search did not converge. Try a different starting state.";
+    return;
   }
-  app.fixed_point = s;
-  app.fixed_residual = residual;
+  app.fixed_point = app.current;
+  for (size_t i = 0; i < n; ++i)
+    set_state_at(app.fixed_point, i, r.x[i]);
+  app.fixed_residual = r.residual;
+  app.fixed_jacobian = r.jacobian;
   app.fixed_ready = true;
-  app.separatrix_curves.clear();
+  if (app.mode == SystemMode::Map) {
+    std::vector<dynsys::analysis::Complex> ev;
+    app.fixed_classification = "multipliers unavailable";
+    if (dynsys::analysis::eigenvalues(r.jacobian, n, &ev)) {
+      size_t inside = 0, outside = 0;
+      for (auto z : ev) {
+        inside += std::abs(z) < 1 - 1e-7;
+        outside += std::abs(z) > 1 + 1e-7;
+        app.fixed_eigenvalues.emplace_back(z.real(), z.imag());
+      }
+      app.fixed_classification = inside == n             ? "attracting"
+                                 : outside == n          ? "repelling"
+                                 : inside + outside == n ? "saddle"
+                                                         : "nonhyperbolic";
+    }
+    app.analysis_message = "Map fixed point: " + app.fixed_classification;
+    return;
+  }
   app.fixed_classification = classify_fixed_jacobian_2d(app);
 
   /* PHASE1: general N-D classification via the from-scratch eigensolver.
@@ -8018,6 +8025,56 @@ dynsys::analysis::Model build_model(AppState &app, AppState::Param *param) {
   };
 
   return model;
+}
+
+void trace_map_overlay(AppState &app, const dynsys::analysis::FlipPoint *flip) {
+  auto *param = find_param(app, app.bif_param);
+  if (!param || app.mode != SystemMode::Map)
+    return;
+  if (std::find(app.state_names.begin(), app.state_names.end(), app.bif_observable) ==
+      app.state_names.end()) {
+    app.map_branch = {};
+    app.analysis_message =
+        "Select a state coordinate as the bifurcation observable to trace its fixed-point branch.";
+    return;
+  }
+  const double original = param->value;
+  auto evaluate = [&](double p, const Coordinates &x, Coordinates &out) {
+    if (param->value != p) {
+      param->value = p;
+      sync_param_values(app);
+    }
+    return evaluate_system(app, x, out);
+  };
+  if (flip) {
+    app.map_branch.pairs = dynsys::analysis::doubled_branch(
+        evaluate, *flip, std::min(app.bif_start, app.bif_end), std::max(app.bif_start, app.bif_end));
+    app.analysis_message = app.map_branch.pairs.empty()
+                               ? "No distinct period-two orbit located near this crossing."
+                               : "Period-two branch ready. Click a paired point for the cobweb.";
+  } else {
+    Coordinates seed(app.state_names.size());
+    for (size_t i = 0; i < seed.size(); ++i)
+      seed[i] = state_at(app.fixed_ready ? app.fixed_point : app.current, i);
+    if (!app.fixed_ready && seed.size() == 1) {
+      // A settled sample helps select a nonzero branch in the logistic preset.
+      Coordinates x = seed, y(1);
+      for (int k = 0; k < 32 && evaluate(original, x, y); ++k) {
+        x = y;
+        if (k > 16 && std::abs(y[0]) > std::abs(seed[0]))
+          seed = y;
+      }
+    }
+    app.map_branch = dynsys::analysis::trace_map(
+        evaluate, original, seed, std::min(app.bif_start, app.bif_end), std::max(app.bif_start, app.bif_end));
+    app.branch_parameter = app.bif_param;
+    app.branch_observable = app.bif_observable;
+    app.analysis_message = app.map_branch.points.empty() ? "Could not trace a fixed point from this seed."
+                                                         : "Fixed-point branch ready.";
+  }
+  param->value = original;
+  sync_param_values(app);
+  app.branch_params = app.param_values;
 }
 
 /* Two-parameter model for fold/Hopf-curve continuation: the vector field as a
@@ -8677,7 +8734,7 @@ void run_bifurcation(AppState &app) {
     State s = app.start;
     for (int j = 0; j < eff_discard; ++j) {
       State next{};
-      if (!step_state(app, s, &next, err, sizeof(err))) { app.analysis_message = err; param->value = old_value; app.integrator = saved_integrator; arena_destroy(&tmp_arena); return; }
+      if (!step_state(app, s, &next, err, sizeof(err))) { app.analysis_message = err; param->value = old_value; sync_param_values(app); app.integrator = saved_integrator; arena_destroy(&tmp_arena); return; }
       s = next;
     }
     /* Lyapunov accumulation via a renormalized shadow orbit, run over the
@@ -8696,7 +8753,7 @@ void run_bifurcation(AppState &app) {
     }
     for (int j = 0; j < eff_keep; ++j) {
       State next{};
-      if (!step_state(app, s, &next, err, sizeof(err))) { app.analysis_message = err; param->value = old_value; app.integrator = saved_integrator; arena_destroy(&tmp_arena); return; }
+      if (!step_state(app, s, &next, err, sizeof(err))) { app.analysis_message = err; param->value = old_value; sync_param_values(app); app.integrator = saved_integrator; arena_destroy(&tmp_arena); return; }
       if (app.bif_compute_lyapunov && dim > 0) {
         State nshadow{};
         if (step_state(app, shadow, &nshadow, err, sizeof(err))) {
@@ -8763,7 +8820,9 @@ void run_bifurcation(AppState &app) {
   app.integrator = saved_integrator; /* restore the user's solver choice */
   arena_destroy(&tmp_arena);
   app.bif_view_valid = false; /* refit the diagram view to the new sweep */
+  sync_param_values(app);
   app.analysis_message = "bifurcation scan completed";
+  if(app.show_map_branch && app.mode==SystemMode::Map) trace_map_overlay(app,nullptr);
 }
 
 /* PHASE D step 2 (foundation): measure the limit-cycle period & amplitude
@@ -9246,6 +9305,9 @@ void draw_top_toolbar(AppState &app) {
     if (ImGui::Button("Clear orbits")) { app.phase_trajectories.clear(); app.separatrix_curves.clear(); }
     ImGui::SameLine();
   }
+  if (app.active_view==AppState::ActiveView::Scene3DBridge && app.bridge_mode==AppState::BridgeMode::ProjectionSolid) {
+    ImGui::Checkbox("Julia planes",&app.linked_planes); ImGui::SameLine();
+  }
   if (app.active_view == AppState::ActiveView::Bifurcation && !app.params.empty()) {
     ImGui::SetNextItemWidth(90);
     if (ImGui::BeginCombo("##bifp", app.bif_param)) {
@@ -9261,6 +9323,11 @@ void draw_top_toolbar(AppState &app) {
     ImGui::SetNextItemWidth(64);
     ImGui::InputDouble("##bife", &app.bif_end, 0, 0, "%.3g"); ImGui::SameLine();
     if (ImGui::Button("Run bifurcation")) run_bifurcation(app);
+    if(app.mode==SystemMode::Map) {
+      ImGui::SameLine();
+      if(ImGui::Checkbox("Fixed-point branch",&app.show_map_branch) && app.show_map_branch)
+        trace_map_overlay(app,nullptr);
+    }
     ImGui::SameLine();
   }
   if (app.active_view == AppState::ActiveView::Continuation && !app.params.empty()) {
@@ -9324,6 +9391,84 @@ void draw_top_toolbar(AppState &app) {
   ImGui::End();
 }
 
+void linked_julia_window(AppState &app) {
+  using namespace dynsys::bridge;
+  const Family family = app.bridge_family;
+  const float size = std::clamp(app.window_width * .16f, 126.f, 220.f);
+  ImGui::SetNextWindowPos(ImVec2(app.window_width - 2 * size - 45, app.window_toolbar_h + 65),
+                          ImGuiCond_FirstUseEver);
+  if (!ImGui::Begin("Parameter and Julia planes", &app.linked_planes, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::End();
+    return;
+  }
+  for (int side = 0; side < 2; ++side) {
+    if (side)
+      ImGui::SameLine();
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted(side ? "Initial state z" : "Parameter c");
+    const double mid = side ? 0 : center(family);
+    Complex c(app.slice_re, app.slice_im);
+    if (app.plane_family[side] != family || (side && app.plane_parameter != c)) {
+      constexpr int n = 240, budget = 120;
+      std::vector<ImU32> pixels(n * n);
+      for (int y = 0; y < n; ++y)
+        for (int x = 0; x < n; ++x) {
+          Complex pos(mid - 2 + 4. * x / (n - 1), 2 - 4. * y / (n - 1));
+          Complex param = side ? c : pos;
+          int k = escape(family, side ? pos : critical(family, param), param, budget);
+          pixels[y * n + x] =
+              k ? fractal_palette(std::fmod(.045 * std::log1p(k) * 5, 1.)) : IM_COL32(12, 17, 28, 255);
+        }
+      GLuint &tex = app.plane_tex[side];
+      if (!tex)
+        glGenTextures(1, &tex);
+      glBindTexture(GL_TEXTURE_2D, tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+      app.plane_family[side] = family;
+      if (side)
+        app.plane_parameter = c;
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImGui::Image((ImTextureID)(uintptr_t)app.plane_tex[side], ImVec2(size, size));
+    if (!side && ImGui::IsItemHovered() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      ImVec2 mouse = ImGui::GetMousePos();
+      app.slice_re = (float)(mid - 2 + 4 * (mouse.x - origin.x) / size);
+      app.slice_im = 2 - 4 * (mouse.y - origin.y) / size;
+      if (app.julia_stack && c != Complex(app.slice_re, app.slice_im))
+        app.bridge_built = false;
+    }
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(origin, ImVec2(origin.x + size, origin.y + size), true);
+    Complex z = side ? critical(family, c) : Complex(app.slice_re, app.slice_im);
+    for (int k = 0; k < (side ? 24 : 1); ++k) {
+      if (!(std::norm(z) <= radius_squared(family, c)) && side)
+        break;
+      ImVec2 pixel(origin.x + (float)(z.real() - mid + 2) * size / 4,
+                   origin.y + (float)(2 - z.imag()) * size / 4);
+      draw->AddCircle(pixel, side ? 2.f : 5.f, IM_COL32(255, 209, 104, 255), 12, 1.6f);
+      z = step(family, z, c);
+    }
+    draw->PopClipRect();
+    ImGui::EndGroup();
+  }
+  ImGui::Text("c = %.4f %+.4fi", app.slice_re, app.slice_im);
+  if (ImGui::SmallButton("c = 0")) {
+    app.slice_re = 0;
+    app.slice_im = 0;
+    app.bridge_built = false;
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Real axis")) {
+    app.slice_im = 0;
+    app.bridge_built = false;
+  }
+  ImGui::SameLine();
+  ImGui::TextDisabled("Gold: critical orbit | 120 iterations");
+  ImGui::End();
+}
+
 void draw_gui(AppState &app) {
   /* PHASE-A: render the active full-area view behind the panels. (3D is
    * already drawn straight to the backbuffer in the main loop.) */
@@ -9349,6 +9494,9 @@ void draw_gui(AppState &app) {
   /* During a clean capture frame we suppress all chrome (top toolbar + side
    * controls panel) so the saved PNG shows the FULL plot at full size, with
    * nothing hidden behind the menus. */
+  if(app.active_view==AppState::ActiveView::Scene3DBridge &&
+     app.bridge_mode==AppState::BridgeMode::ProjectionSolid && app.linked_planes)
+    linked_julia_window(app);
   if (app.capturing_clean) return;
 
   draw_top_toolbar(app);
@@ -9504,14 +9652,19 @@ void draw_gui(AppState &app) {
         if (ImGui::IsItemHovered())
           ImGui::SetTooltip("State-space (Julia) needs 2 state variables; this 1-D map only has parameter-space.");
       }
+      if (app.bridge_family!=Family::None && ImGui::Button("Explore linked Julia planes")) {
+        app.active_view=AppState::ActiveView::Scene3DBridge;
+        app.bridge_mode=AppState::BridgeMode::ProjectionSolid;app.linked_planes=true;
+        app.bridge_built=app.bridge_cam_init=false;
+      }
       if (app.fractal_mode == AppState::FractalMode::Buddhabrot)
         ImGui::TextWrapped("Buddhabrot: accumulates the orbits of ESCAPING points into a density "
                            "map. It builds up and sharpens the longer you leave it. Best on the "
                            "complex-quadratic (Mandelbrot) system.");
       else
       ImGui::TextWrapped("Mandelbrot = which parameter values keep the start orbit bounded. "
-                         "Julia = which initial points stay bounded for fixed parameters. "
-                         "The logistic bifurcation diagram is the real-axis slice of this.");
+                         "Filled Julia set = initial points with bounded orbits for the selected polynomial. "
+                         "The Julia set is the boundary of the filled set for the polynomial families.");
       if (app.fractal_mode == AppState::FractalMode::ParameterSpace && app.params.size() >= 1) {
         if (ImGui::BeginCombo("re axis = param", app.params[std::min((size_t)app.fractal_param_cx_index, app.params.size()-1)].name.c_str())) {
           for (int i = 0; i < (int)app.params.size(); ++i)
@@ -9545,21 +9698,8 @@ void draw_gui(AppState &app) {
   if (app.active_view == AppState::ActiveView::Scene3DBridge) {
     if (ImGui::CollapsingHeader("3D bridge", ImGuiTreeNodeFlags_DefaultOpen)) {
       bool changed = false;
-      /* The projection-solid bridge is only meaningful when the LOADED system
-       * has a matching family (logistic/quadratic -> z^2+c, cubic map -> z^3+c,
-       * sine map -> c*sin z). For systems with no such bridge (Henon, Lozi,
-       * Ikeda, tent, Gauss, the ODE flows, ...) the button is disabled and we
-       * say why. "current system" always works; "side-by-side" is the special
-       * Mandelbrot/logistic illustration. */
-      const int sys_fam = bridge_family_for_system(app);
-      const bool proj_ok = (sys_fam >= 0);
-      const char *fam_name = (sys_fam == 1) ? "cubic  z\u00b3+c"
-                           : (sys_fam == 2) ? "sine  c\u00b7sin(z)"
-                           : (sys_fam == 0) ? "quadratic  z\u00b2+c" : "(none)";
-      /* keep the family in sync with the loaded system */
-      if (sys_fam == 0) app.bridge_family = AppState::BridgeFamily::Quadratic;
-      else if (sys_fam == 1) app.bridge_family = AppState::BridgeFamily::Cubic;
-      else if (sys_fam == 2) app.bridge_family = AppState::BridgeFamily::Sine;
+      const bool proj_ok = app.bridge_family != Family::None && app.mode==SystemMode::Map;
+      const char *fam_name = dynsys::bridge::name(app.bridge_family);
       if (!proj_ok && app.bridge_mode == AppState::BridgeMode::ProjectionSolid) {
         app.bridge_mode = AppState::BridgeMode::CurrentSystem;
         app.bridge_built = false; app.bridge_cam_init = false;
@@ -9575,13 +9715,9 @@ void draw_gui(AppState &app) {
       if (!proj_ok) ImGui::EndDisabled();
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         if (proj_ok)
-          ImGui::SetTooltip("ONE 3D object whose two shadows are this system's fractal set and its "
-                            "bifurcation diagram. Family: %s (matched to the loaded system).", fam_name);
+          ImGui::SetTooltip("Critical orbits across the parameter plane of %s.",fam_name);
         else
-          ImGui::SetTooltip("No unified bridge exists for this system. It only exists when the 1-D "
-                            "map is the real slice of an iterated complex polynomial (logistic, "
-                            "cubic, sine) or the complex-quadratic system. Load one of those, or "
-                            "use 'current system'.");
+          ImGui::SetTooltip("No complex family registered for these equations. Explore their parameter sweep in current system.");
       }
       ImGui::SameLine();
       if (ImGui::RadioButton("side-by-side", mode == 0)) { mode = 0; }
@@ -9599,17 +9735,28 @@ void draw_gui(AppState &app) {
                                     : app.bridge_mode;
 
       if (app.bridge_mode == AppState::BridgeMode::ProjectionSolid) {
-        ImGui::TextWrapped("One 3D object built by iterating this system's complex map over the "
-                           "plane. Its footprint (look down the vertical axis) is the fractal "
-                           "connectedness set; its real-axis silhouette (look from the front) is "
-                           "the bifurcation diagram. Two projections of the SAME structure.");
-        ImGui::Text("family (from loaded system): %s", fam_name);
-        if (app.bridge_family == AppState::BridgeFamily::Sine)
-          ImGui::TextDisabled("(sine is experimental: sparse and largely chaotic.)");
-        changed |= ImGui::Checkbox("color by period", &app.bridge_color_by_period);
-        changed |= ImGui::SliderInt("resolution", &app.bridge_mandel_res, 120, 700);
-        ImGui::TextDisabled("Tip: look straight down -> the set; from the front -> the bifurcation "
-                            "diagram. Left-drag rotate, right-drag move, wheel zoom.");
+        ImGui::Text("Family: %s",fam_name);
+        ImGui::Checkbox("Linked parameter and Julia planes", &app.linked_planes);
+        if (ImGui::Checkbox("Julia slice stack", &app.julia_stack)) {
+          changed=true; app.bridge_cam_init=false;
+        }
+        if (app.julia_stack) {
+          float center=(float)dynsys::bridge::center(app.bridge_family);
+          changed |= ImGui::SliderFloat("selected Re(c)",&app.slice_re,center-2,center+2);
+          changed |= ImGui::SliderFloat("slice line Im(c)",&app.slice_im,-2,2);
+          changed |= ImGui::Checkbox("filled slices",&app.slice_cloud);
+          changed |= ImGui::Checkbox("late critical orbit",&app.slice_orbits);
+        } else {
+          changed |= ImGui::Checkbox("Real parameter section only",&app.real_section);
+        }
+        if (ImGui::Button("Front projection")) { app.angle_x=0; app.angle_y=0; }
+        ImGui::SameLine();
+        if (ImGui::Button("Top projection")) { app.angle_x=90; app.angle_y=0; }
+        if (!app.julia_stack) changed |= ImGui::SliderInt("resolution", &app.bridge_mandel_res, 120, 700);
+        if (app.bridge_family==Family::Sine)
+          ImGui::TextDisabled("Sine uses a finite orbit cutoff; it is not a polynomial escape test.");
+        if (app.state_names.size()==1 && app.bridge_family==Family::Quadratic)
+          ImGui::TextDisabled("Logistic coordinates: c = r(2-r)/4, z = r(1/2-x).");
       } else if (app.bridge_mode == AppState::BridgeMode::Classic) {
         ImGui::TextWrapped("The Mandelbrot set (flat) with the logistic bifurcation diagram "
                            "rising along its real axis. They align because z^2+c and the "
@@ -9624,22 +9771,27 @@ void draw_gui(AppState &app) {
                               "keyed to the attracting cycle's period (1 amber, 2 blue, 3 green, ...).");
         changed |= ImGui::SliderInt("Mandelbrot resolution", &app.bridge_mandel_res, 120, 700);
       } else {
-        const int sf = bridge_family_for_system(app);
-        if (sf < 0)
-          ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f),
-                             "This system has no unified fractal<->bifurcation bridge, so this is "
-                             "NOT the Mandelbrot-style 3D object -- it is just this system's "
-                             "bifurcation diagram lifted into 3D.");
-        ImGui::TextWrapped("Lifts THIS system's bifurcation diagram into 3D: the primary "
-                           "parameter along x, the observable's value as height, and an "
-                           "optional second parameter stacked along z. Works for any system.");
+        if(app.state_names.size()>=2 && app.mode==SystemMode::Map)
+          changed |= ImGui::Checkbox("Stack phase portraits at fixed secondary parameters",&app.state_stack);
+        if(app.state_stack && app.mode==SystemMode::Map && app.state_names.size()>=2) {
+          changed |= ImGui::Checkbox("Inspect one attractor",&app.single_attractor);
+          if(app.single_attractor) {
+            changed |= ImGui::SliderFloat("Position in sweep",&app.attractor_slice,0,1);
+            ImGui::Text("%s = %.5g",app.bif_param,app.bif_start+app.attractor_slice*(app.bif_end-app.bif_start));
+          }
+          if(ImGui::Button("Phase projection")) { app.angle_x=0; app.angle_y=90; }
+          ImGui::SameLine();
+          if(ImGui::Button("Bifurcation projection")) { app.angle_x=0; app.angle_y=0; }
+        }
+        ImGui::TextWrapped("Sweep the primary parameter horizontally. Phase stacking uses a second state coordinate for depth.");
         /* primary parameter + range come from the bifurcation view's settings */
-        ImGui::InputText("x param (primary)", app.bif_param, sizeof(app.bif_param));
+        changed |= ImGui::InputText("x param (primary)", app.bif_param, sizeof(app.bif_param));
         changed |= ImGui::InputDouble("x min", &app.bif_start, 0.0, 0.0, "%.4g");
         changed |= ImGui::InputDouble("x max", &app.bif_end, 0.0, 0.0, "%.4g");
-        ImGui::InputText("observable", app.bif_observable, sizeof(app.bif_observable));
+        changed |= ImGui::InputText("observable", app.bif_observable, sizeof(app.bif_observable));
         ImGui::Separator();
-        ImGui::InputText("z param (optional 2nd)", app.bridge_param2, sizeof(app.bridge_param2));
+        ImGui::BeginDisabled(app.state_stack);
+        changed |= ImGui::InputText("z param (optional 2nd)", app.bridge_param2, sizeof(app.bridge_param2));
         if (app.bridge_param2[0] != '\0') {
           changed |= ImGui::InputDouble("z min", &app.bridge_p2_min, 0.0, 0.0, "%.4g");
           changed |= ImGui::InputDouble("z max", &app.bridge_p2_max, 0.0, 0.0, "%.4g");
@@ -9647,11 +9799,15 @@ void draw_gui(AppState &app) {
         } else {
           ImGui::TextDisabled("(leave z param empty for a single diagram lifted to 3D)");
         }
+        ImGui::EndDisabled();
       }
-      changed |= ImGui::SliderInt("bifurcation slices", &app.bridge_bif_slices, 60, 1500);
-      changed |= ImGui::SliderInt("attractor points/slice", &app.bridge_bif_keep, 20, 400);
-      changed |= ImGui::SliderFloat("bifurcation height", &app.bridge_height, 5.0f, 40.0f, "%.1f");
-      if (ImGui::Button("Rebuild bridge") || changed) { app.bridge_built = false; app.bridge_cam_init = false; }
+      if (app.bridge_mode!=AppState::BridgeMode::ProjectionSolid)
+        changed |= ImGui::SliderInt("bifurcation slices", &app.bridge_bif_slices, 60, 1500);
+      if (app.bridge_mode!=AppState::BridgeMode::ProjectionSolid || !app.julia_stack)
+        changed |= ImGui::SliderInt("attractor points/slice", &app.bridge_bif_keep, 20, 400);
+      if (app.bridge_mode!=AppState::BridgeMode::ProjectionSolid)
+        changed |= ImGui::SliderFloat("bifurcation height", &app.bridge_height, 5.0f, 40.0f, "%.1f");
+      if (ImGui::Button("Rebuild bridge") || changed) app.bridge_built = false;
       ImGui::TextDisabled("%d points. drag to rotate, wheel to zoom.", app.bridge_point_count);
     }
   }
@@ -10068,7 +10224,7 @@ void draw_gui(AppState &app) {
       ImGui::TextWrapped("%s | residual %.3g", fp.c_str(), app.fixed_residual);
       if (!app.fixed_classification.empty()) ImGui::Text("classification: %s", app.fixed_classification.c_str());
       if (!app.fixed_eigenvalues.empty()) {
-        std::string ev = "eigenvalues:";
+        std::string ev = app.mode==SystemMode::Map?"multipliers:":"eigenvalues:";
         for (const auto &z : app.fixed_eigenvalues) {
           char buf[96];
           if (std::fabs(z.second) < 1e-12) std::snprintf(buf, sizeof(buf), " %.6g", z.first);
@@ -11077,10 +11233,14 @@ int run_shot(int argc, char **argv) {
   if (app.bridge_mode == AppState::BridgeMode::ProjectionSolid &&
       bridge_family_for_system(app) < 0)
     app.bridge_mode = AppState::BridgeMode::CurrentSystem;
-  if (bridge_family_q == "cubic") app.bridge_family = AppState::BridgeFamily::Cubic;
-  else if (bridge_family_q == "sine") app.bridge_family = AppState::BridgeFamily::Sine;
-  else if (bridge_family_q == "quadratic") app.bridge_family = AppState::BridgeFamily::Quadratic;
-  /* else: leave whatever compile_system auto-detected for the loaded system */
+  if (!bridge_family_q.empty() && bridge_family_q!="auto")
+    std::fprintf(stderr,"Bridge family follows the compiled model.\n");
+  if (bridge_mode_q=="stack" && app.bridge_family!=Family::None) {
+    app.julia_stack=true; app.linked_planes=true;
+  }
+  if (bridge_mode_q=="attractors") {
+    app.bridge_mode=AppState::BridgeMode::CurrentSystem; app.state_stack=true;
+  }
 
   app.window_width = 1280; app.window_height = 1000; /* larger canvas for crisp shots */
   GLFWwindow *window = nullptr;
@@ -11241,6 +11401,7 @@ int main(int argc, char **argv) {
   glDeleteProgram(app.shader_program);
   if (app.scene_fbo) glDeleteFramebuffers(1, &app.scene_fbo);
   if (app.scene_tex) glDeleteTextures(1, &app.scene_tex);
+  glDeleteTextures(2,app.plane_tex);
   if (app.fractal_tex) glDeleteTextures(1, &app.fractal_tex);
   if (app.basin_tex) glDeleteTextures(1, &app.basin_tex);
   if (app.scan_tex) glDeleteTextures(1, &app.scan_tex);

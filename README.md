@@ -66,6 +66,33 @@ available — computes exact eigenvalues and certified derivatives.
 - A `--headless` runner for batch integration, differential testing, and
   benchmarking without opening a window.
 
+## Exploring a bifurcation in 3D
+
+Load **Complex quadratic (Mandelbrot/Julia)** and open **3D bridge**. Enable
+**Julia planes** and drag the gold marker in the parameter plane. The other
+pane shows initial states for the selected complex parameter; gold dots trace
+the critical orbit. Dark pixels survived the iteration budget. In Setup,
+**Julia slice stack** places those state planes along Re(c), holding Im(c)
+fixed. The highlighted slice follows your selection. Choose **Real axis**,
+hide **filled slices**, and use **Front projection** to isolate the real
+critical-orbit bifurcation diagram. The original additive orbit cloud and
+classic side-by-side scene are still available.
+
+The power families of degree 2, 3 and 4, the odd cubic, and the sine preset use
+their own equations. Logistic uses the conjugate quadratic coordinates
+`c = r(2-r)/4`, `z = r(1/2-x)`. The sine image uses a finite orbit cutoff.
+For **Hénon map 2D**, open **3D bridge → current system** and select **Stack
+phase portraits**. Sweep `a` with `b` fixed: each slice contains sampled
+`(x,y)` iterates. **Inspect one attractor** isolates one parameter value.
+
+In **Bifurcation**, enable **Fixed-point branch** for a map and a state
+coordinate. Green is attracting; dashed red has a multiplier of modulus at
+least one. The branch follows one numerical root as the parameter varies.
+Use **Find fixed point** first to choose a seed. For scalar maps, click a gold
+flip marker to trace a period-two orbit, then click a pink point to open its
+cobweb. Iteration and residual tolerances limit what can be resolved close
+to a bifurcation.
+
 ## Build
 
 The Nix flake provides Dear ImGui, GLEW, GLFW, cglm, OpenGL/X libraries,

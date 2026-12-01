@@ -404,7 +404,7 @@ test-bridge: $(BRIDGE_TEST_TARGET)
 test-bridgefamily: $(BUILD_DIR)/bridge_family_smoke$(EXEEXT)
 	./$(BUILD_DIR)/bridge_family_smoke$(EXEEXT)
 
-$(BUILD_DIR)/bridge_family_smoke$(EXEEXT): test/bridge_family_smoke.cpp
+$(BUILD_DIR)/bridge_family_smoke$(EXEEXT): test/bridge_family_smoke.cpp src/bridge_family.h
 	@$(MKDIR_P) $(dir $@)
 	$(CXX) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) test/bridge_family_smoke.cpp -o $@ -lm
 
@@ -963,3 +963,11 @@ test-cycle: $(BUILD_DIR)/cycle_smoke$(EXEEXT)
 $(BUILD_DIR)/cycle_smoke$(EXEEXT): test/cycle_smoke.cpp $(TEST_OBJ_DIR)/src/analysis.o
 	@$(MKDIR_P) $(dir $@)
 	$(CXX) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) -I$(SRC_DIR) $^ -o $@ -lm
+
+.PHONY: test-map-branch
+test: test-map-branch
+test-map-branch: $(BUILD_DIR)/map_branch_smoke$(EXEEXT)
+	./$<
+
+$(BUILD_DIR)/map_branch_smoke$(EXEEXT): test/map_branch_smoke.cpp src/fixed_point.h $(TEST_OBJ_DIR)/src/analysis.o
+	$(CXX) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) -I$(SRC_DIR) $< $(TEST_OBJ_DIR)/src/analysis.o -o $@ -lm
