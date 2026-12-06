@@ -24,14 +24,13 @@
         "lastModified": 1795130373,
         "narHash": "sha256-q23XMvYg6GEA5m9xyTwgJu1QglDTz+6PzMJAWHIPDVU=",
         "owner": "hydrastro",
-        "repo": "ds",
+        "repo": "dsa",
         "rev": "909b4a462410b190db2488cb0fac7fca088af81c",
         "type": "github"
       },
       "original": {
         "owner": "hydrastro",
-        "repo": "ds",
-        "rev": "909b4a462410b190db2488cb0fac7fca088af81c",
+        "repo": "dsa",
         "type": "github"
       }
     },
@@ -122,11 +121,11 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1739482815,
-        "narHash": "sha256-/5Lwtmp/8j+ro32gXzitucSdyjJ6QehfJCL58WNA7N0=",
+        "lastModified": 1796020869,
+        "narHash": "sha256-jUnXp3BS27F5TjsJ9xoY1wd+FWLFX8XU2AI+4c2gSBo=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "ba0939c506a03c60a765cd7f7c43794816540eec",
+        "rev": "7687e73ff4391c39d61e37f5628756e47bfb0cdf",
         "type": "github"
       },
       "original": {
@@ -189,11 +188,11 @@
     "tpcas": {
       "flake": false,
       "locked": {
-        "lastModified": 1781993023,
-        "narHash": "sha256-tXaCSb4zu6xHYQN+0kRlnHc+Mvu8TK72RbJpbcsJfNs=",
+        "lastModified": 1795606769,
+        "narHash": "sha256-FnmmZRpwfFhufeVG9r6NqFLlK7xv3ndwVMCJxfbFa5o=",
         "owner": "hydrastro",
         "repo": "tpcas",
-        "rev": "7849f7bbc1656a36f784189bf29b405a21f2987b",
+        "rev": "b5a060552bdb7d1bdb255b19e51bf43eb34759cb",
         "type": "github"
       },
       "original": {

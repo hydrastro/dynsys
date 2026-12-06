@@ -68,15 +68,19 @@ available — computes exact eigenvalues and certified derivatives.
 
 ## Exploring a bifurcation in 3D
 
-Load **Complex quadratic (Mandelbrot/Julia)** and open **3D bridge**. Enable
-**Julia planes** and drag the gold marker in the parameter plane. The other
-pane shows initial states for the selected complex parameter; gold dots trace
-the critical orbit. Dark pixels survived the iteration budget. In Setup,
-**Julia slice stack** places those state planes along Re(c), holding Im(c)
-fixed. The highlighted slice follows your selection. Choose **Real axis**,
-hide **filled slices**, and use **Front projection** to isolate the real
-critical-orbit bifurcation diagram. The original additive orbit cloud and
-classic side-by-side scene are still available.
+Load **Cubic map** and choose **family** on the main toolbar. The parameter
+plane and initial-state plane show the same equation, `z → cz − z³`.
+Click the left plane to select `c`. The horizontal gold line selects a
+constant Im(c); the diagram below samples late critical-orbit values along
+that entire line. Click the diagram to inspect a different real part of c.
+Choose **Real axis** to follow the real cubic family. Its positive fixed
+point for c > 1 is √(c−1), with multiplier 3−2c; at c = 2 it reaches −1.
+
+Zoom with the wheel, **+**/**=**, or **−** (including keypad keys) over the
+plot you want to inspect. Right-drag either plane to pan. **3D slices**
+opens the native bridge at the selected parameter, with the same horizontal
+cut. In the 3D controls, hide **filled slices** and choose **Front projection**
+to isolate the late orbit. Finite iteration budgets approximate the pictures.
 
 The power families of degree 2, 3 and 4, the odd cubic, and the sine preset use
 their own equations. Logistic uses the conjugate quadratic coordinates

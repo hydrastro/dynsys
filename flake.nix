@@ -93,11 +93,11 @@
         pkgs.glew
         pkgs.glfw3
         pkgs.libGL
-        pkgs.xorg.libX11
-        pkgs.xorg.libXcursor
-        pkgs.xorg.libXi
-        pkgs.xorg.libXinerama
-        pkgs.xorg.libXrandr
+        pkgs.libX11
+        pkgs.libXcursor
+        pkgs.libXi
+        pkgs.libXinerama
+        pkgs.libXrandr
       ];
 
       mkDynsys =

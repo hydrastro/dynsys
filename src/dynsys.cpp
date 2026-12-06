@@ -405,7 +405,7 @@ struct AppState {
   /* PHASE6-UI: which plot fills the window background. */
   /* PHASE-A: the active system exposes a set of full-area views; the
    * toolbar offers only the ones valid for its dimension/mode. */
-  enum class ActiveView { Line1D, Phase2D, Scene3D, Bifurcation, Fractal, Scene3DBridge, Basins, ParamScan2D, Continuation, IFS, LimitCycle };
+  enum class ActiveView { Line1D, Phase2D, Scene3D, Bifurcation, Fractal, FamilyPlanes, Scene3DBridge, Basins, ParamScan2D, Continuation, IFS, LimitCycle };
   ActiveView active_view = ActiveView::Phase2D;
   bool show_side_panel = true;
   float window_toolbar_h = 32.0f;
@@ -565,11 +565,16 @@ struct AppState {
   enum class BridgeMode { Classic, CurrentSystem, ProjectionSolid };
   BridgeMode bridge_mode = BridgeMode::ProjectionSolid;
   Family bridge_family = Family::None;
-  bool julia_stack = false, linked_planes = false, slice_cloud = true, slice_orbits = true;
+  bool julia_stack = false, slice_cloud = true, slice_orbits = true;
   bool state_stack = false, real_section = false, single_attractor = false;
   float attractor_slice = 0.7f;
   float slice_re = -1.0f, slice_im = 0.0f;
   GLuint plane_tex[2]{};
+  double plane_span[2]{2,2};
+  std::complex<double> plane_offset[2]{};
+  int plane_resolution[2]{};
+  std::vector<Point2> tail_samples;
+  double tail_im = NAN;
   Family plane_family[2]{Family::None,Family::None};
   std::complex<double> plane_parameter{};
   std::vector<double> bridge_parameters;
@@ -772,6 +777,18 @@ static inline double clamped_wheel(double w) {
   if (w > 1.0) w = 1.0;
   if (w < -1.0) w = -1.0;
   return w;
+}
+
+// Called only by the plot under the pointer. ImGui owns the GLFW wheel callback.
+double plot_zoom_ticks() {
+  const ImGuiIO &io = ImGui::GetIO();
+  if (io.WantTextInput || ImGui::IsAnyItemActive() || io.KeyCtrl || io.KeyAlt || io.KeySuper) return 0;
+  double ticks = io.MouseWheel;
+  if (!io.WantCaptureKeyboard) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) ++ticks;
+    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) --ticks;
+  }
+  return clamped_wheel(ticks);
 }
 
 void set_vec3(vec3 v, float x, float y, float z) {
@@ -2627,8 +2644,12 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
     const int fam = bridge_family_for_system(app);
     app.bridge_family = static_cast<Family>(fam);
     app.slice_re = fam==(int)Family::Quadratic ? -1.f : (float)dynsys::bridge::center(app.bridge_family);
+    app.plane_span[0]=app.plane_span[1]=2;
+    app.plane_offset[0]=app.plane_offset[1]={};
+    app.plane_resolution[0]=app.plane_resolution[1]=0;
+    app.tail_im=NAN;
     app.slice_im = 0;
-    app.julia_stack = app.linked_planes = app.real_section = false;
+    app.julia_stack = app.real_section = false;
     app.state_stack = app.single_attractor = false;
     if (fam < 0 && app.bridge_mode == AppState::BridgeMode::ProjectionSolid)
       app.bridge_mode = AppState::BridgeMode::CurrentSystem; /* no bridge -> lift loaded system */
@@ -3401,15 +3422,6 @@ void cursor_position_callback(GLFWwindow *window, double xpos, double ypos) {
   }
 }
 
-void scroll_callback(GLFWwindow *window, double xoffset, double yoffset) {
-  (void)xoffset;
-  auto *app = static_cast<AppState *>(glfwGetWindowUserPointer(window));
-  if (app == nullptr || ImGui::GetIO().WantCaptureMouse) return;
-  app->zoom *= static_cast<float>(std::pow(1.1, std::max(-1.0, std::min(1.0, yoffset))));
-  app->zoom = std::max(0.05f, std::min(app->zoom, 100.0f));
-  update_projection(*app);
-}
-
 void draw_attractor(AppState &app) {
   glBindVertexArray(app.vao);
   if (app.current_point + 1 < app.num_points) {
@@ -3496,6 +3508,7 @@ const char *view_requirement(AppState::ActiveView v) {
     case AppState::ActiveView::Phase2D:     return "2 or more state variables";
     case AppState::ActiveView::Scene3D:     return "3-D systems (three state variables)";
     case AppState::ActiveView::Bifurcation: return "a system with at least one parameter";
+    case AppState::ActiveView::FamilyPlanes: return "Parameter plane, dynamical plane and critical-orbit diagram of a recognized complex family";
     case AppState::ActiveView::Fractal:     return "a map: a parameter (parameter-space) or 2 state vars (state-space Julia)";
     case AppState::ActiveView::Scene3DBridge: return "parameter sweeps, critical orbits and Julia slices";
     case AppState::ActiveView::Basins:      return "2+ state variables (and ideally several attractors)";
@@ -3520,6 +3533,7 @@ bool view_valid(const AppState &app, AppState::ActiveView v) {
     case AppState::ActiveView::Phase2D:     return d >= 2;
     case AppState::ActiveView::Scene3D:     return system_is_3d(app);
     case AppState::ActiveView::Bifurcation: return !app.params.empty();
+    case AppState::ActiveView::FamilyPlanes: return app.bridge_family != Family::None;
     case AppState::ActiveView::Fractal:
       /* parameter-space escape map needs >=1 parameter; state-space (Julia)
        * needs >=2 state variables. A 1-D map (e.g. the logistic map) is valid
@@ -3680,16 +3694,10 @@ void render_scene_background(AppState &app) {
       app.pan_x += io.MouseDelta.x * world_per_px;
       app.pan_y -= io.MouseDelta.y * world_per_px;   /* screen y is down */
     }
-    if (io.MouseWheel != 0.0f) {
-      app.zoom *= std::pow(1.15f, (float)clamped_wheel(io.MouseWheel));
+    if (const double ticks = plot_zoom_ticks()) {
+      app.zoom *= std::pow(1.25f, (float)ticks);
       app.zoom = std::max(0.002f, std::min(app.zoom, 1000.0f));  /* wide zoom-out range */
       update_projection(app);
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) {
-      app.zoom = std::min(app.zoom * 1.1f, 1000.0f); update_projection(app);
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) {
-      app.zoom = std::max(app.zoom / 1.1f, 0.002f); update_projection(app);
     }
     /* reset pan with a press of '0' (escape hatch from a lost view) */
     if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
@@ -3860,6 +3868,12 @@ void reset_current_view(AppState &app) {
       }
       app.phase_bounds_valid = false;
       app.basin_dirty = true;
+      break;
+    case AppState::ActiveView::FamilyPlanes:
+      app.plane_span[0]=app.plane_span[1]=2;
+      app.plane_offset[0]=app.plane_offset[1]={};
+      app.plane_resolution[0]=app.plane_resolution[1]=0;
+      app.tail_im=NAN;
       break;
     case AppState::ActiveView::Fractal:
       if (app.params.empty()) {
@@ -4453,9 +4467,9 @@ void draw_auto_fixed_points(AppState &app, ImDrawList *draw,
     const size_t ziy = app.state_names.empty() ? 0 : (size_t)std::max(0, std::min(app.phase_y_index, (int)app.state_names.size()-1));
     PlotBounds zb = current_phase_bounds(app, zix, ziy);
     const Point2 ctr{0.5*(zb.xmin+zb.xmax), 0.5*(zb.ymin+zb.ymax)};
-    if (ImGui::SmallButton("zoom out")) zoom_phase_bounds(app, zb, ctr, 1.40);
+    if (ImGui::SmallButton("zoom out")) zoom_phase_bounds(app, zb, ctr, 1.25);
     ImGui::SameLine();
-    if (ImGui::SmallButton("zoom in"))  zoom_phase_bounds(app, zb, ctr, 0.71);
+    if (ImGui::SmallButton("zoom in"))  zoom_phase_bounds(app, zb, ctr, 0.8);
     ImGui::SameLine();
     if (ImGui::SmallButton("reset view")) { app.phase_auto_bounds = true; app.phase_bounds_valid = false; }
   }
@@ -4511,21 +4525,13 @@ void draw_auto_fixed_points(AppState &app, ImDrawList *draw,
         restart_main_from_state(app, seed);
       }
     }
-    if (io.MouseWheel != 0.0f) {
+    if (const double ticks = plot_zoom_ticks()) {
       /* wheel up -> zoom in (shrink span). 0.8 per notch is responsive
        * without being twitchy. */
-      const double factor = std::pow(0.8, clamped_wheel(static_cast<double>(io.MouseWheel)));
+      const double factor = std::pow(0.8, ticks);
       zoom_phase_bounds(app, bounds, mouse_data, factor);
     }
-    /* PHASE6-UI: keyboard zoom for the phase plane, about the view
-     * center. +/= zoom in, -/_ zoom out. (The arrow/WASD camera keys
-     * only affect the 3D view; the 2D plane has its own bounds.) */
-    const Point2 view_center{0.5 * (bounds.xmin + bounds.xmax),
-                             0.5 * (bounds.ymin + bounds.ymax)};
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
-      zoom_phase_bounds(app, bounds, view_center, 0.83);
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
-      zoom_phase_bounds(app, bounds, view_center, 1.20);
+
   }
   if (active && ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
     ImGuiIO &io = ImGui::GetIO();
@@ -4664,7 +4670,7 @@ void draw_auto_fixed_points(AppState &app, ImDrawList *draw,
  * Standard pplane-style mouse scheme:
  *   left-click           : add an orbit through the clicked point
  *   left-drag            : pan the view
- *   wheel / + / -        : zoom (about cursor for wheel, center for keys)
+ *   wheel / + / -        : zoom (about the pointer)
  *   double-click         : auto-fit to data
  * Orbits accumulate; they are only removed by an explicit Clear.
  * ============================================================ */
@@ -4717,13 +4723,9 @@ void render_line1d_background(AppState &app) {
       set_state_at(seed, ix, mouse_data.x);
       restart_main_from_state(app, seed);
     }
-    if (io.MouseWheel != 0.0f)
-      zoom_phase_bounds(app, b, mouse_data, std::pow(0.8, clamped_wheel((double)io.MouseWheel)));
-    const Point2 c{0.5 * (b.xmin + b.xmax), 0.5 * (b.ymin + b.ymax)};
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
-      zoom_phase_bounds(app, b, c, 0.83);
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
-      zoom_phase_bounds(app, b, c, 1.20);
+    if (const double ticks = plot_zoom_ticks())
+      zoom_phase_bounds(app, b, mouse_data, std::pow(0.8, ticks));
+
   }
 
   /* backdrop + axes */
@@ -4872,13 +4874,9 @@ void render_phase_background(AppState &app) {
       const double dy = static_cast<double>(io.MouseDelta.y) / std::max(1.0f, h) * (bounds.ymax - bounds.ymin);
       pan_phase_bounds(app, bounds, dx, dy);
     }
-    if (io.MouseWheel != 0.0f)
-      zoom_phase_bounds(app, bounds, mouse_data, std::pow(0.8, clamped_wheel(static_cast<double>(io.MouseWheel))));
-    const Point2 center{0.5 * (bounds.xmin + bounds.xmax), 0.5 * (bounds.ymin + bounds.ymax)};
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd))
-      zoom_phase_bounds(app, bounds, center, 0.83);
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract))
-      zoom_phase_bounds(app, bounds, center, 1.20);
+    if (const double ticks = plot_zoom_ticks())
+      zoom_phase_bounds(app, bounds, mouse_data, std::pow(0.8, ticks));
+
   }
 
   /* --- drawing --- */
@@ -5337,9 +5335,9 @@ void render_fractal_background(AppState &app) {
   if (!io.WantCaptureMouse) {
     auto invx = [&](float pxf){ return app.fractal_xmin + (double)pxf / w * (app.fractal_xmax - app.fractal_xmin); };
     auto invy = [&](float pyf){ return app.fractal_ymin + (double)pyf / h * (app.fractal_ymax - app.fractal_ymin); };
-    if (io.MouseWheel != 0.0f) {
+    if (const double ticks = plot_zoom_ticks()) {
       const double mx = invx(io.MousePos.x), my = invy(io.MousePos.y);
-      const double f = std::pow(0.8, clamped_wheel((double)io.MouseWheel));
+      const double f = std::pow(0.8, ticks);
       app.fractal_xmin = mx + (app.fractal_xmin - mx) * f;
       app.fractal_xmax = mx + (app.fractal_xmax - mx) * f;
       app.fractal_ymin = my + (app.fractal_ymin - my) * f;
@@ -5390,7 +5388,7 @@ void render_fractal_background(AppState &app) {
                   app.buddha_samples, app.fractal_xmin, app.fractal_xmax, app.fractal_ymin, app.fractal_ymax);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), bhud);
     draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
-                  "accumulates as you watch (longer = sharper).  drag: pan   wheel: zoom");
+                  "accumulates as you watch (longer = sharper).  drag: pan   wheel or +/-: zoom");
     return;
   }
 
@@ -5427,7 +5425,7 @@ void render_fractal_background(AppState &app) {
   draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), hud);
   if (!io.WantCaptureMouse)
     draw->AddText(ImVec2(14, h - 24), IM_COL32(150, 150, 160, 200),
-                  "drag: pan   wheel: zoom   (set mode/params/iterations in the Setup tab)");
+                  "drag: pan   wheel or +/-: zoom   (set mode/params/iterations in the Setup tab)");
 }
 
 /* ============================================================
@@ -5807,7 +5805,7 @@ void render_basin_background(AppState &app) {
   if (!io.WantCaptureMouse) {
     const ImVec2 p0(0, 0);
     const Point2 m = screen_to_plot(b, p0, w, h, io.MousePos);
-    if (io.MouseWheel != 0.0f) { zoom_phase_bounds(app, b, m, std::pow(0.8, clamped_wheel((double)io.MouseWheel))); app.basin_dirty = true; }
+    if (const double ticks = plot_zoom_ticks()) { zoom_phase_bounds(app, b, m, std::pow(0.8, ticks)); app.basin_dirty = true; }
     if (ImGui::IsMouseDragging(ImGuiMouseButton_Left) && !ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
       /* clamp the per-frame delta: a spurious large jump (e.g. focus regained,
        * or the very first drag frame reporting accumulated motion) must not be
@@ -5890,7 +5888,7 @@ void render_basin_background(AppState &app) {
   }
   if (!io.WantCaptureMouse)
     draw->AddText(ImVec2(14, h - 24), IM_COL32(150, 150, 160, 200),
-                  "grey = didn't settle · black = escaped · colors = distinct attractors    drag: pan  wheel: zoom  double-click: reset");
+                  "grey = didn't settle · black = escaped · colors = distinct attractors    drag: pan  wheel or +/-: zoom  double-click: reset");
 }
 
 /* ============================================================
@@ -6024,9 +6022,9 @@ void render_scan_background(AppState &app) {
   if (!io.WantCaptureMouse) {
     auto invx = [&](float pxf){ return app.scan_xmin + (double)pxf / w * (app.scan_xmax - app.scan_xmin); };
     auto invy = [&](float pyf){ return app.scan_ymin + (double)(h - pyf) / h * (app.scan_ymax - app.scan_ymin); };
-    if (io.MouseWheel != 0.0f) {
+    if (const double ticks = plot_zoom_ticks()) {
       const double mx = invx(io.MousePos.x), my = invy(io.MousePos.y);
-      const double f = std::pow(0.8, clamped_wheel((double)io.MouseWheel));
+      const double f = std::pow(0.8, ticks);
       app.scan_xmin = mx + (app.scan_xmin - mx) * f; app.scan_xmax = mx + (app.scan_xmax - mx) * f;
       app.scan_ymin = my + (app.scan_ymin - my) * f; app.scan_ymax = my + (app.scan_ymax - my) * f;
       app.scan_dirty = true;
@@ -6079,7 +6077,7 @@ void render_scan_background(AppState &app) {
                 app.scan_lyap_min, app.scan_lyap_max);
   draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), hud);
   draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
-                "blue/dark = periodic (shrimps);  warm/bright = chaotic.  drag: pan  wheel: zoom");
+                "blue/dark = periodic (shrimps);  warm/bright = chaotic.  drag: pan  wheel or +/-: zoom");
   /* For the complex-quadratic system the two parameters ARE Re(c), Im(c), so
    * the Lyapunov scan of the c-plane genuinely reproduces the Mandelbrot set
    * (bounded orbits = negative exponent). Say so, since it understandably
@@ -6828,8 +6826,8 @@ void render_bridge_scene(AppState &app) {
       app.center_x += io.MouseDelta.x * world_per_px_x;
       app.center_y -= io.MouseDelta.y * world_per_px_y;
     }
-    if (io.MouseWheel != 0.0f) {
-      app.zoom *= std::pow(1.15f, (float)clamped_wheel(io.MouseWheel));
+    if (const double ticks = plot_zoom_ticks()) {
+      app.zoom *= std::pow(1.25f, (float)ticks);
       app.zoom = std::max(0.05f, std::min(app.zoom, 100.0f));
     }
   }
@@ -6868,7 +6866,7 @@ void render_bridge_scene(AppState &app) {
     draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235),
                   "3D bridge (side-by-side) — the Mandelbrot set is the floor, the logistic bifurcation is the vertical face, joined along the real axis (gold spine)");
     draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
-                  "ROTATE to read each face: from the side the set, from the front the cascade — they share the c-axis because z^2+c and the logistic map are conjugate.  drag: rotate   wheel: zoom");
+                  "ROTATE to read each face: from the side the set, from the front the cascade — they share the c-axis because z^2+c and the logistic map are conjugate.  drag: rotate   wheel or +/-: zoom");
   }
 }
 
@@ -6944,8 +6942,8 @@ void render_bifurcation_background(AppState &app) {
   const bool over = !io.WantCaptureMouse;
   if (over) {
     const double mx = inv_x(io.MousePos.x), my = inv_y(io.MousePos.y);
-    if (io.MouseWheel != 0.0f) {
-      const double f = std::pow(0.85, (double)io.MouseWheel);
+    if (const double ticks = plot_zoom_ticks()) {
+      const double f = std::pow(0.8, ticks);
       vx0 = mx + (vx0 - mx) * f; vx1 = mx + (vx1 - mx) * f;
       vy0 = my + (vy0 - my) * f; vy1 = my + (vy1 - my) * f;
     }
@@ -6953,14 +6951,6 @@ void render_bifurcation_background(AppState &app) {
       const double ddx = (double)io.MouseDelta.x / plot_w * (vx1 - vx0);
       const double ddy = -(double)io.MouseDelta.y / plot_h * (vy1 - vy0);
       vx0 -= ddx; vx1 -= ddx; vy0 += ddy; vy1 += ddy;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) {
-      const double cx=0.5*(vx0+vx1), cy=0.5*(vy0+vy1), f=0.83;
-      vx0=cx+(vx0-cx)*f; vx1=cx+(vx1-cx)*f; vy0=cy+(vy0-cy)*f; vy1=cy+(vy1-cy)*f;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) {
-      const double cx=0.5*(vx0+vx1), cy=0.5*(vy0+vy1), f=1.20;
-      vx0=cx+(vx0-cx)*f; vx1=cx+(vx1-cx)*f; vy0=cy+(vy0-cy)*f; vy1=cy+(vy1-cy)*f;
     }
     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) app.bif_view_valid = false;
     app.bif_view_xmin=vx0; app.bif_view_xmax=vx1; app.bif_view_ymin=vy0; app.bif_view_ymax=vy1;
@@ -7216,8 +7206,8 @@ void render_continuation_background(AppState &app) {
   const bool over = !io.WantCaptureMouse;
   if (over) {
     const double mx = inv_x(io.MousePos.x), my = inv_y(io.MousePos.y);
-    if (io.MouseWheel != 0.0f) {
-      const double f = std::pow(0.85, (double)io.MouseWheel);
+    if (const double ticks = plot_zoom_ticks()) {
+      const double f = std::pow(0.8, ticks);
       vx0 = mx + (vx0 - mx) * f; vx1 = mx + (vx1 - mx) * f;
       vy0 = my + (vy0 - my) * f; vy1 = my + (vy1 - my) * f;
     }
@@ -9139,8 +9129,8 @@ void fit_scene_to_orbit(AppState &app) {
       app.pan_x += io.MouseDelta.x * world_per_px;
       app.pan_y -= io.MouseDelta.y * world_per_px;
     }
-    if (io.MouseWheel != 0.0f) {
-      app.zoom *= std::pow(1.15f, (float)clamped_wheel(io.MouseWheel));
+    if (const double ticks = plot_zoom_ticks()) {
+      app.zoom *= std::pow(1.25f, (float)ticks);
       app.zoom = std::max(0.002f, std::min(app.zoom, 1000.0f));
       update_projection(app);
     }
@@ -9289,6 +9279,7 @@ void draw_top_toolbar(AppState &app) {
   view_radio("2D phase", AppState::ActiveView::Phase2D);
   view_radio("3D", AppState::ActiveView::Scene3D);
   view_radio("bifurcation", AppState::ActiveView::Bifurcation);
+  view_radio("family", AppState::ActiveView::FamilyPlanes);
   view_radio("fractal", AppState::ActiveView::Fractal);
   view_radio("3D bridge", AppState::ActiveView::Scene3DBridge);
   view_radio("basins", AppState::ActiveView::Basins);
@@ -9305,8 +9296,14 @@ void draw_top_toolbar(AppState &app) {
     if (ImGui::Button("Clear orbits")) { app.phase_trajectories.clear(); app.separatrix_curves.clear(); }
     ImGui::SameLine();
   }
-  if (app.active_view==AppState::ActiveView::Scene3DBridge && app.bridge_mode==AppState::BridgeMode::ProjectionSolid) {
-    ImGui::Checkbox("Julia planes",&app.linked_planes); ImGui::SameLine();
+  if(app.active_view==AppState::ActiveView::FamilyPlanes) {
+    if(ImGui::Button("Real axis")) { app.slice_im=0; app.bridge_built=false; }
+    ImGui::SameLine();
+    if(ImGui::Button("3D slices")) {
+      app.julia_stack=true; app.bridge_mode=AppState::BridgeMode::ProjectionSolid;
+      app.bridge_built=app.bridge_cam_init=false; app.active_view=AppState::ActiveView::Scene3DBridge;
+    }
+    ImGui::SameLine();
   }
   if (app.active_view == AppState::ActiveView::Bifurcation && !app.params.empty()) {
     ImGui::SetNextItemWidth(90);
@@ -9382,42 +9379,76 @@ void draw_top_toolbar(AppState &app) {
     if (ImGui::Button("Sweep")) run_lc_continuation(app);
     ImGui::SameLine();
   }
-  ImGui::TextDisabled("  %d FPS | %s | %dD%s", app.fps, mode_name(app.mode),
-                      effective_dimension(app),
-                      app.active_view == AppState::ActiveView::Phase2D
-                          ? "  | click: add orbit, drag: pan, wheel/+/-: zoom"
-                          : "  | left-drag: rotate, right-drag: pan, wheel/+/-: zoom");
+  ImGui::TextDisabled("%d FPS | %s | %dD",app.fps,mode_name(app.mode),effective_dimension(app));
   app.window_toolbar_h = ImGui::GetWindowHeight();
   ImGui::End();
 }
 
-void linked_julia_window(AppState &app) {
+void render_family_background(AppState &app) {
   using namespace dynsys::bridge;
-  const Family family = app.bridge_family;
-  const float size = std::clamp(app.window_width * .16f, 126.f, 220.f);
-  ImGui::SetNextWindowPos(ImVec2(app.window_width - 2 * size - 45, app.window_toolbar_h + 65),
-                          ImGuiCond_FirstUseEver);
-  if (!ImGui::Begin("Parameter and Julia planes", &app.linked_planes, ImGuiWindowFlags_AlwaysAutoResize)) {
-    ImGui::End();
+  const auto family = app.bridge_family;
+  auto *draw = ImGui::GetBackgroundDrawList();
+  auto &io = ImGui::GetIO();
+  const ImVec2 window = io.DisplaySize;
+  const float left = (app.show_side_panel && !app.capturing_clean ? app.panel_x1 : 0) + 18;
+  const float top = app.window_toolbar_h + 16, width = window.x - left - 18, height = window.y - top - 12;
+  const ImU32 text = IM_COL32(213, 221, 231, 255), gold = IM_COL32(255, 209, 104, 255);
+  draw->AddRectFilled({0, 0}, window, IM_COL32(12, 13, 17, 255));
+  if (family == Family::None)
+    return;
+  if (width < 160 || height < 200) {
+    draw->AddText({left, top}, text, "Hide controls for more plot space.");
     return;
   }
+  const float size = std::min((width - 18) / 2, height * .52f);
+  char title[160];
+  std::snprintf(title, sizeof(title), "%s     c = %.5g %+.5gi", name(family), app.slice_re, app.slice_im);
+  draw->AddText({left, top}, text, title);
   for (int side = 0; side < 2; ++side) {
-    if (side)
-      ImGui::SameLine();
-    ImGui::BeginGroup();
-    ImGui::TextUnformatted(side ? "Initial state z" : "Parameter c");
-    const double mid = side ? 0 : center(family);
-    Complex c(app.slice_re, app.slice_im);
-    if (app.plane_family[side] != family || (side && app.plane_parameter != c)) {
-      constexpr int n = 240, budget = 120;
+    const ImVec2 origin(left + (width - 2 * size - 18) / 2 + side * (size + 18), top + 44);
+    const ImVec2 end(origin.x + size, origin.y + size);
+    draw->AddText({origin.x, origin.y - 19}, text,
+                  side ? "Initial states  (Re z, Im z)" : "Parameters  (Re c, Im c)");
+    const bool hovered = !io.WantCaptureMouse && ImGui::IsMouseHoveringRect(origin, end, false);
+    auto &span = app.plane_span[side];
+    auto &offset = app.plane_offset[side];
+    const double home = side ? 0 : center(family);
+    auto cursor = [&]() {
+      return Complex(2 * (io.MousePos.x - origin.x) / size - 1, 1 - 2 * (io.MousePos.y - origin.y) / size);
+    };
+    bool dirty = false;
+    if (hovered) {
+      if (double ticks = plot_zoom_ticks()) {
+        double next = std::clamp(span * std::pow(.8, ticks), 1e-8, 20.);
+        offset += (span - next) * cursor();
+        span = next;
+        dirty = true;
+      }
+      if (ImGui::IsMouseDragging(ImGuiMouseButton_Right)) {
+        offset += Complex(-io.MouseDelta.x, io.MouseDelta.y) * (2 * span / size);
+        dirty = true;
+      }
+      if (!side && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        auto selected = home + offset + span * cursor();
+        app.slice_re = selected.real();
+        app.slice_im = selected.imag();
+        app.bridge_built = false;
+      }
+    }
+    const Complex mid = home + offset, c(app.slice_re, app.slice_im);
+    const int n = std::clamp((int)size, 64, (side && io.MouseDown[0]) || dirty ? 160 : 480);
+    if (dirty || app.plane_resolution[side] != n || app.plane_family[side] != family ||
+        (side && app.plane_parameter != c)) {
+      if (!side)
+        app.tail_im = NAN;
       std::vector<ImU32> pixels(n * n);
       for (int y = 0; y < n; ++y)
         for (int x = 0; x < n; ++x) {
-          Complex pos(mid - 2 + 4. * x / (n - 1), 2 - 4. * y / (n - 1));
-          Complex param = side ? c : pos;
-          int k = escape(family, side ? pos : critical(family, param), param, budget);
+          const Complex pos = mid + span * Complex(2. * x / (n - 1) - 1, 1 - 2. * y / (n - 1));
+          const Complex param = side ? c : pos;
+          const int k = escape(family, side ? pos : critical(family, param), param, 120);
           pixels[y * n + x] =
-              k ? fractal_palette(std::fmod(.045 * std::log1p(k) * 5, 1.)) : IM_COL32(12, 17, 28, 255);
+              k ? fractal_palette(std::fmod(.225 * std::log1p(k), 1.)) : IM_COL32(12, 17, 28, 255);
         }
       GLuint &tex = app.plane_tex[side];
       if (!tex)
@@ -9427,46 +9458,90 @@ void linked_julia_window(AppState &app) {
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
       app.plane_family[side] = family;
+      app.plane_resolution[side] = n;
       if (side)
         app.plane_parameter = c;
     }
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    ImGui::Image((ImTextureID)(uintptr_t)app.plane_tex[side], ImVec2(size, size));
-    if (!side && ImGui::IsItemHovered() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-      ImVec2 mouse = ImGui::GetMousePos();
-      app.slice_re = (float)(mid - 2 + 4 * (mouse.x - origin.x) / size);
-      app.slice_im = 2 - 4 * (mouse.y - origin.y) / size;
-      if (app.julia_stack && c != Complex(app.slice_re, app.slice_im))
-        app.bridge_built = false;
-    }
-    ImDrawList *draw = ImGui::GetWindowDrawList();
-    draw->PushClipRect(origin, ImVec2(origin.x + size, origin.y + size), true);
-    Complex z = side ? critical(family, c) : Complex(app.slice_re, app.slice_im);
+    draw->AddImage((ImTextureID)(uintptr_t)app.plane_tex[side], origin, end);
+    draw->PushClipRect(origin, end, true);
+    Complex z = side ? critical(family, c) : c;
     for (int k = 0; k < (side ? 24 : 1); ++k) {
-      if (!(std::norm(z) <= radius_squared(family, c)) && side)
+      if (side && !(std::norm(z) <= radius_squared(family, c)))
         break;
-      ImVec2 pixel(origin.x + (float)(z.real() - mid + 2) * size / 4,
-                   origin.y + (float)(2 - z.imag()) * size / 4);
-      draw->AddCircle(pixel, side ? 2.f : 5.f, IM_COL32(255, 209, 104, 255), 12, 1.6f);
+      auto q = (z - mid) / span;
+      ImVec2 pixel(origin.x + size * (1 + q.real()) / 2, origin.y + size * (1 - q.imag()) / 2);
+      if (!side)
+        draw->AddLine({origin.x, pixel.y}, {end.x, pixel.y}, IM_COL32(255, 209, 104, 140));
+      draw->AddCircle(pixel, side ? 2 : 5, gold, 16, 1.5);
       z = step(family, z, c);
     }
     draw->PopClipRect();
-    ImGui::EndGroup();
   }
-  ImGui::Text("c = %.4f %+.4fi", app.slice_re, app.slice_im);
-  if (ImGui::SmallButton("c = 0")) {
-    app.slice_re = 0;
-    app.slice_im = 0;
-    app.bridge_built = false;
+  // Sample the very same horizontal cut marked on the parameter plane.
+  const ImVec2 start(left, top + size + 78), end(window.x - 18, window.y - 32);
+  if (end.y <= start.y)
+    return;
+  if (!io.WantCaptureMouse && ImGui::IsMouseHoveringRect(start, end, false)) {
+    const double u = 2 * (io.MousePos.x - start.x) / (end.x - start.x) - 1;
+    const double v = 1 - 2 * (io.MousePos.y - start.y) / (end.y - start.y);
+    if (double ticks = plot_zoom_ticks()) {
+      // Share the horizontal axis with the parameter plane and the orbit
+      // coordinate with the dynamical plane.
+      for (int side = 0; side < 2; ++side) {
+        const double old = app.plane_span[side], next = std::clamp(old * std::pow(.8, ticks), 1e-8, 20.);
+        app.plane_offset[side] += (old - next) * (side ? v : u);
+        app.plane_span[side] = next;
+        app.plane_resolution[side] = 0;
+      }
+      app.tail_im = NAN;
+    }
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      app.slice_re = center(family) + app.plane_offset[0].real() + app.plane_span[0] * u;
+      app.bridge_built = false;
+    }
   }
-  ImGui::SameLine();
-  if (ImGui::SmallButton("Real axis")) {
-    app.slice_im = 0;
-    app.bridge_built = false;
+  const double mid = center(family) + app.plane_offset[0].real(), span = app.plane_span[0];
+  std::snprintf(title, sizeof(title), "Late critical orbit   |   Re(c) [%.3g, %.3g], Im(c) = %.4g",
+                mid - span, mid + span, app.slice_im);
+  draw->AddText({left, start.y - 20}, text, title);
+  if (app.tail_im != app.slice_im) {
+    app.tail_im = app.slice_im;
+    app.tail_samples.clear();
+    for (int i = 0; i < 640; ++i) {
+      Complex c(mid + span * (2. * i / 639 - 1), app.slice_im), z = critical(family, c);
+      const double limit = radius_squared(family, c);
+      for (int j = 0; j < 288; ++j) {
+        z = step(family, z, c);
+        if (!(std::norm(z) <= limit))
+          break;
+        if (j >= 240)
+          app.tail_samples.push_back({c.real(), z.real()});
+      }
+    }
   }
-  ImGui::SameLine();
-  ImGui::TextDisabled("Gold: critical orbit | 120 iterations");
-  ImGui::End();
+  draw->AddRect(start, end, IM_COL32(65, 75, 90, 255));
+  draw->PushClipRect(start, end, true);
+  auto px = [&](double v) { return start.x + (1 + (v - mid) / span) * (end.x - start.x) / 2; };
+  // Keep the parameter scale readable when comparing a split with the parameter plane.
+  const int divisions = width >= 480 ? 8 : 4;
+  for (int i = 1; i < divisions; ++i) {
+    double value = mid + span * (2.0 * i / divisions - 1);
+    float x = px(value);
+    char label[32];
+    std::snprintf(label, sizeof(label), "%.5g", value);
+    draw->AddLine({x, start.y}, {x, end.y}, IM_COL32(45, 50, 58, 160));
+    draw->AddText({x + 3, end.y - ImGui::GetTextLineHeight()}, text, label);
+  }
+  for (auto p : app.tail_samples) {
+    const float x = px(p.x), y = start.y + (1 - (p.y - app.plane_offset[1].real()) / app.plane_span[1]) *
+                                               (end.y - start.y) / 2;
+    draw->AddRectFilled({x, y}, {x + 1.6f, y + 1.6f}, IM_COL32(118, 204, 238, 200));
+  }
+  draw->AddLine({(float)px(app.slice_re), start.y}, {(float)px(app.slice_re), end.y}, gold);
+  draw->PopClipRect();
+  draw->AddText(
+      {left, end.y + 3}, text,
+      "Height: Re(z)   |   Click parameter to select; wheel or +/- to zoom; right-drag to pan a plane.");
 }
 
 void draw_gui(AppState &app) {
@@ -9481,6 +9556,7 @@ void draw_gui(AppState &app) {
       else render_phase_background(app);
       break;
     case AppState::ActiveView::Bifurcation: render_bifurcation_background(app); break;
+    case AppState::ActiveView::FamilyPlanes: render_family_background(app); break;
     case AppState::ActiveView::Fractal:     render_fractal_background(app); break;
     case AppState::ActiveView::Scene3DBridge: /* drawn to backbuffer in main loop */ break;
     case AppState::ActiveView::Basins:      render_basin_background(app); break;
@@ -9494,9 +9570,7 @@ void draw_gui(AppState &app) {
   /* During a clean capture frame we suppress all chrome (top toolbar + side
    * controls panel) so the saved PNG shows the FULL plot at full size, with
    * nothing hidden behind the menus. */
-  if(app.active_view==AppState::ActiveView::Scene3DBridge &&
-     app.bridge_mode==AppState::BridgeMode::ProjectionSolid && app.linked_planes)
-    linked_julia_window(app);
+
   if (app.capturing_clean) return;
 
   draw_top_toolbar(app);
@@ -9653,8 +9727,7 @@ void draw_gui(AppState &app) {
           ImGui::SetTooltip("State-space (Julia) needs 2 state variables; this 1-D map only has parameter-space.");
       }
       if (app.bridge_family!=Family::None && ImGui::Button("Explore linked Julia planes")) {
-        app.active_view=AppState::ActiveView::Scene3DBridge;
-        app.bridge_mode=AppState::BridgeMode::ProjectionSolid;app.linked_planes=true;
+        app.active_view=AppState::ActiveView::FamilyPlanes;
         app.bridge_built=app.bridge_cam_init=false;
       }
       if (app.fractal_mode == AppState::FractalMode::Buddhabrot)
@@ -9736,7 +9809,7 @@ void draw_gui(AppState &app) {
 
       if (app.bridge_mode == AppState::BridgeMode::ProjectionSolid) {
         ImGui::Text("Family: %s",fam_name);
-        ImGui::Checkbox("Linked parameter and Julia planes", &app.linked_planes);
+        if (ImGui::Button("Parameter, Julia and orbit diagram")) app.active_view=AppState::ActiveView::FamilyPlanes;
         if (ImGui::Checkbox("Julia slice stack", &app.julia_stack)) {
           changed=true; app.bridge_cam_init=false;
         }
@@ -10991,6 +11064,9 @@ void draw_gui(AppState &app) {
 }
 
 bool init_glfw_window(AppState &app, GLFWwindow **out_window) {
+  glfwSetErrorCallback([](int code, const char *description) {
+    std::fprintf(stderr, "GLFW error 0x%08X: %s\n", static_cast<unsigned>(code), description);
+  });
   if (!glfwInit()) {
     std::fprintf(stderr, "Failed to initialize GLFW\n");
     return false;
@@ -11010,7 +11086,6 @@ bool init_glfw_window(AppState &app, GLFWwindow **out_window) {
   glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
   glfwSetMouseButtonCallback(window, mouse_button_callback);
   glfwSetCursorPosCallback(window, cursor_position_callback);
-  glfwSetScrollCallback(window, scroll_callback);
   glewExperimental = GL_TRUE;
   if (glewInit() != GLEW_OK) {
     std::fprintf(stderr, "Failed to initialize GLEW\n");
@@ -11205,6 +11280,7 @@ int run_shot(int argc, char **argv) {
   else if (pick("phase")) app.active_view = AppState::ActiveView::Phase2D;
   else if (pick("scene3d")) app.active_view = AppState::ActiveView::Scene3D;
   else if (pick("bifurcation")) app.active_view = AppState::ActiveView::Bifurcation;
+  else if (pick("family")) app.active_view=AppState::ActiveView::FamilyPlanes;
   else if (pick("fractal")) app.active_view = AppState::ActiveView::Fractal;
   if (!fractalmode_q.empty()) {
     if (fractalmode_q == "buddhabrot" || fractalmode_q == "buddha") app.fractal_mode = AppState::FractalMode::Buddhabrot;
@@ -11236,7 +11312,7 @@ int run_shot(int argc, char **argv) {
   if (!bridge_family_q.empty() && bridge_family_q!="auto")
     std::fprintf(stderr,"Bridge family follows the compiled model.\n");
   if (bridge_mode_q=="stack" && app.bridge_family!=Family::None) {
-    app.julia_stack=true; app.linked_planes=true;
+    app.julia_stack=true;
   }
   if (bridge_mode_q=="attractors") {
     app.bridge_mode=AppState::BridgeMode::CurrentSystem; app.state_stack=true;
