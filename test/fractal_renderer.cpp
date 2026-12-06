@@ -84,5 +84,43 @@ int main() {
         "Period-two basin classification failed");
   auto escapes = real_basin_column(Family::Quadratic, 2., -.1, .1, 12, 50);
   check(escapes.outside == 12 && escapes.cycles.empty(), "Escape classification failed");
+  double seed_c = -1, seed_x = 0;
+  auto branch = trace_periodic(Family::Quadratic, 2, seed_c, seed_x, -2, .25);
+  FlipSeed flip{};
+  check(branch.points.size() > 20 && branch_flip(branch, flip) && std::abs(flip.c + 1.25) < 1e-6,
+        "Quadratic period-two flip missing");
+  bool repelling = false;
+  for (const auto &q : branch.points) {
+    check(primitive_cycle(q, 2) && std::abs(q.multiplier - 4 * (q.c + 1)) < 1e-6,
+          "Incorrect period-two branch or multiplier");
+    repelling |= q.multiplier < -2;
+  }
+  check(repelling, "Trace stopped at loss of stability");
+  auto four = doubled_branch(Family::Quadratic, branch, -2, .25, seed_c, seed_x);
+  check(four.period == 4 && branch_flip(four, flip) && std::abs(flip.c + 1.3681) < .001,
+        "Period-four branch or flip missing");
+  auto eight = doubled_branch(Family::Quadratic, four, -2, .25, seed_c, seed_x);
+  check(eight.period == 8 && eight.points.size() > 8, "Period-eight branch switch failed");
+  check(trace_periodic(Family::Power3, 2, 0, 0, -1, 1).points.empty(),
+        "A fixed point was accepted as primitive period two");
+  load_model(app, "Buddhabrot");
+  check(app.active_view == AppState::ActiveView::Fractal &&
+            app.fractal_mode == AppState::FractalMode::Buddhabrot,
+        "Buddhabrot preset did not open the density view");
+  app.buddha_batch = 2048;
+  auto saved_params = app.param_values;
+  compute_buddhabrot(app, 64, 48, pixels, true);
+  auto first = app.buddha_accum;
+  check(std::set<uint32_t>(pixels.begin(), pixels.end()).size() > 10 && app.buddha_samples == 2048,
+        "Buddhabrot failed to accumulate or draw");
+  compute_buddhabrot(app, 64, 48, pixels, false);
+  check(first != app.buddha_accum && app.buddha_samples == 4096, "Histogram did not refine");
+  compute_buddhabrot(app, 64, 48, pixels, true);
+  check(first == app.buddha_accum && app.param_values == saved_params,
+        "Restart changed samples or live parameters");
+  app.buddha_min_escape = app.fractal_max_iter + 1;
+  compute_buddhabrot(app, 64, 48, pixels, true);
+  check(std::all_of(app.buddha_accum.begin(), app.buddha_accum.end(), [](auto n) { return n == 0; }),
+        "Orbits outside the escape-time filter contributed density");
   std::puts("Fractal renderer and orbit-cut checks passed");
 }

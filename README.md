@@ -128,6 +128,35 @@ large finite excursion before the orbit reaches a root. The same option is
 available to custom map models. Run `make test-fractal-renderer` in the
 native build environment to exercise the production pixel sampler.
 
+### Following a cycle after period doubling
+
+Load **Complex quadratic (Mandelbrot/Julia)** and open **family** or **3D
+bridge**. Under **Periodic branches**, choose period 2, seed parameter −1 and
+seed state 0, then **Trace periodic branch**. The orbit alternates between
+0 and −1 at this seed. Green segments attract, orange dashes mark
+non-attracting segments, and white rings mark estimated flips. The first
+flip occurs at parameter −1.25. Choose **Trace doubled period** there to
+follow period 4. Repeat on the period-4 branch to follow period 8.
+
+The tracer solves the real cycle equation using pseudo-arclength continuation
+in both directions within the family plot’s parameter range. It accepts
+primitive periods 2 through 8 for the registered real map families, rejects
+lower-period roots, and draws each phase point of the orbit. A branch can end
+at the plot boundary, a phase collision, or a numerical correction failure.
+A missing trace is inconclusive. Flip parameters are interpolated between
+samples. A trace on the real axis is visible on the real Julia row and the
+3D projection solid.
+
+### Buddhabrot
+
+Select **Fractals / Buddhabrot** in the preset picker. This opens an
+accumulating image of the states visited by escaping quadratic critical
+orbits. **Samples per frame** sets the work budget. **Minimum escape
+iteration** lets you emphasize longer-lived trajectories. **Pause
+accumulation** holds the picture for inspection, and **Restart accumulation**
+replays the deterministic sample stream. Changing the displayed bounds
+starts a histogram in the new coordinates.
+
 ## Build
 
 The Nix flake provides Dear ImGui, GLEW, GLFW, cglm, OpenGL/X libraries,

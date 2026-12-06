@@ -41,7 +41,7 @@ extern "C" {
 
 #include "analysis.h"
 #include "bridge_family.h"
-#include "real_basins.h"
+#include "periodic_branch.h"
 #include "fixed_point.h"
 #include "expr_ir_ad.h"
 #include "cas_bridge.h"
@@ -526,7 +526,9 @@ struct AppState {
   std::vector<uint32_t> buddha_accum;
   int buddha_w = 0, buddha_h = 0;
   uint32_t buddha_max = 1u;
-  long buddha_samples = 0;
+  unsigned long long buddha_samples = 0;
+  bool buddha_paused = false;
+  int buddha_batch = 12000, buddha_min_escape = 1;
   uint32_t buddha_rng = 22695477u;
   bool use_complex_extension = true;
   bool fractal_axis_down = false;
@@ -581,6 +583,11 @@ struct AppState {
   std::complex<double> plane_offset[2]{};
   int plane_resolution[2]{};
   std::vector<Point2> tail_samples;
+  dynsys::bridge::PeriodicBranch periodic_branch;
+  int trace_period = 2;
+  double trace_c = -1., trace_state = 0.;
+  bool show_periodic = true;
+  std::string trace_status;
   bool family_fixed_points = false, compare_real_basins = false;
   std::vector<dynsys::bridge::BasinColumn> real_basins;
   int basin_probe_seeds = 24;
@@ -1938,7 +1945,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
   bool explicit_mode = false;
   SystemMode next_mode = SystemMode::ODE;
   bool next_poincare_enabled = false;
-  bool next_fractal_convergence = false;
+  bool next_fractal_convergence = false, next_buddhabrot = false;
   bool next_view2d_set = false;
   double next_view2d[4] = {0, 0, 0, 0};
   node_t *next_section_body = nullptr;
@@ -2098,6 +2105,10 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
         next_plot3d_bodies[axis] = parse_expr(fields[axis], "line " + std::to_string(line_no + 1) + " plot3d axis");
         if (next_plot3d_bodies[axis] == nullptr) { arena_destroy(&next_arena); return false; }
       }
+      continue;
+    }
+    if (lhs == "fractal_view" && rhs == "buddhabrot") {
+      next_buddhabrot = true;
       continue;
     }
     if (lhs == "fractal_test" && (rhs == "convergence" || rhs == "escape")) {
@@ -2673,6 +2684,11 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
     app.plane_resolution[0]=app.plane_resolution[1]=0;
     app.tail_im=NAN;
     app.real_basins.clear();
+    app.periodic_branch = {};
+    app.trace_status.clear();
+    app.trace_period = 2;
+    app.trace_c = app.bridge_family == Family::OddCubic ? 2.2 : app.bridge_family == Family::Sine ? .82 : -1.;
+    app.trace_state = dynsys::bridge::critical(app.bridge_family, app.trace_c).real();
     app.slice_im = 0;
     app.julia_stack = app.real_section = false;
     app.state_stack = app.single_attractor = false;
@@ -2680,6 +2696,12 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
       app.bridge_mode = AppState::BridgeMode::CurrentSystem; /* no bridge -> lift loaded system */
     else if (fam >= 0)
       app.bridge_mode = AppState::BridgeMode::ProjectionSolid;
+  }
+  if (next_buddhabrot && app.mode==SystemMode::Map && app.state_names.size()>=2 && app.params.size()>=2) {
+    app.active_view = AppState::ActiveView::Fractal;
+    app.fractal_mode = AppState::FractalMode::Buddhabrot;
+    app.buddha_paused = false;
+    app.fractal_escape_r = 2.;
   }
   app.fractal_dirty = true;
   app.basin_dirty = true;
@@ -2890,6 +2912,7 @@ domega = 0 - sin(theta)
     {"Tinkerbell map", "Discrete maps", "# Tinkerbell map\nstate x, y\nmode = map\nparam a = 0.9 [0,2]\nparam b = 0 - 0.6013 [-2,2]\nparam c = 2.0 [0,4]\nparam d = 0.5 [0,2]\nview2d = -1.5, 0.5, -1.8, 0.6\nx_next = x*x - y*y + a*x + b*y\ny_next = 2*x*y + c*x + d*y\n", {-0.72,-0.64,0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Newton fractal (z^3 - 1)", "Fractals", "# Newton's method for z^3 = 1, as a 2D map.\n# Three roots -> three basins with fractal boundaries.\nfractal_test = convergence\n# Switch to the 'basins' view after loading.\nstate x, y\nmode = map\nview2d = -2, 2, -2, 2\n# z^2 = a + i b\nx_next = x - ( ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(x*x-y*y)) + ( x*(2*x*y) + y*(x*x-y*y) )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\ny_next = y - ( ( x*(2*x*y) + y*(x*x-y*y) )*(3*(x*x-y*y)) - ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\n", {0.5,0.5,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Complex quadratic (Mandelbrot/Julia)", "Fractals", "# z -> z^2 + c  (x+iy)^2 + (cx+i cy)\n# Fractal view: parameter space = Mandelbrot, state space = Julia.\nstate x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*x - y*y + cx\ny_next = 2*x*y + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
+    {"Buddhabrot", "Fractals", "# z -> z^2 + c  (x+iy)^2 + (cx+i cy)\nfractal_view = buddhabrot\nstate x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*x - y*y + cx\ny_next = 2*x*y + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Burning Ship fractal", "Fractals", "# Burning Ship: z -> (|Re z| + i|Im z|)^2 + c.\n# The absolute values break the symmetry and produce the famous 'ship'\n# silhouette with masts/antenna. Open the Fractal view (parameter space).\nstate x, y\nmode = map\nparam cx = 0 [-2.2, 1.2]\nparam cy = 0 [-2, 1]\nview2d = -2.2, 1.2, -2, 1\nx_next = abs(x)*abs(x) - abs(y)*abs(y) + cx\ny_next = 2*abs(x)*abs(y) + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Multibrot (z^3 + c)", "Fractals", "state x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*(x*x-3*y*y)+cx\ny_next = y*(3*x*x-y*y)+cy\n", {0,0,0,0}, 1, 1, Integrator::RK4,1,0,0,0},
     {"Multibrot (z^4 + c)", "Fractals", "# Multibrot of degree 4: z -> z^4 + c. Higher powers add lobes to the\n# Mandelbrot set (degree d gives d-1 fold symmetry). Open the Fractal view.\n# z^4 = (x^2-y^2)^2 - (2xy)^2  +  i * 2(x^2-y^2)(2xy)\nstate x, y\nmode = map\nparam cx = 0 [-1.6, 1.6]\nparam cy = 0 [-1.6, 1.6]\nview2d = -1.6, 1.6, -1.6, 1.6\nx_next = (x*x - y*y)*(x*x - y*y) - (2*x*y)*(2*x*y) + cx\ny_next = 2*(x*x - y*y)*(2*x*y) + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
@@ -5037,18 +5060,22 @@ ImU32 fractal_palette(double t) {
  * persistent accumulation buffer (app.buddha_accum) and re-maps it to colour,
  * so the image converges and sharpens the longer you watch. */
 void compute_buddhabrot(AppState &app, int W, int H, std::vector<uint32_t> &out, bool reset) {
-  if (W < 2) W = 2;
-  if (H < 2) H = 2;
+  if (W < 2)
+    W = 2;
+  if (H < 2)
+    H = 2;
   const size_t npix = (size_t)W * H;
   out.assign(npix, 0xff000000u);
   const size_t n = app.state_names.size();
-  if (n < 2 || app.mode != SystemMode::Map) return;
+  if (n < 2 || app.mode != SystemMode::Map)
+    return;
 
-  if (reset || app.buddha_accum.size() != npix ||
-      app.buddha_w != W || app.buddha_h != H) {
+  if (reset || app.buddha_accum.size() != npix || app.buddha_w != W || app.buddha_h != H) {
     app.buddha_accum.assign(npix, 0u);
     app.buddha_samples = 0;
-    app.buddha_w = W; app.buddha_h = H;
+    app.buddha_rng = 22695477u;
+    app.buddha_w = W;
+    app.buddha_h = H;
     app.buddha_max = 1u;
   }
 
@@ -5063,51 +5090,84 @@ void compute_buddhabrot(AppState &app, int W, int H, std::vector<uint32_t> &out,
 
   /* a deterministic-ish RNG so the image is reproducible per session */
   uint32_t &rng = app.buddha_rng;
-  auto urand = [&]() { rng = rng * 1664525u + 1013904223u; return (double)(rng >> 8) * (1.0 / 16777216.0); };
+  auto urand = [&]() {
+    rng = rng * 1664525u + 1013904223u;
+    return (double)(rng >> 8) * (1.0 / 16777216.0);
+  };
 
   /* trajectory buffer to record visited (re,im) before knowing if it escapes */
-  static std::vector<std::pair<float,float>> traj;
+  static std::vector<std::pair<float, float>> traj;
   traj.clear();
 
   /* sample budget per call: enough to make progress, capped to stay responsive */
-  const int batch = 20000;
+  const int batch = app.buddha_batch;
+  const bool quadratic = app.bridge_family == Family::Quadratic && n == 2 && app.params.size() == 2 &&
+                         app.params[0].name == "cx" && app.params[1].name == "cy";
   /* sample c over a slightly padded box so orbits that wander in from outside
    * the view are represented too. */
-  const double sx0 = -2.2, sx1 = 0.8, sy0 = -1.4, sy1 = 1.4;
+  const double sx0 = quadratic ? -2. : -2.2, sx1 = quadratic ? 2. : .8;
+  const double sy0 = quadratic ? -2. : -1.4, sy1 = quadratic ? 2. : 1.4;
   for (int sIdx = 0; sIdx < batch; ++sIdx) {
     const double cre = sx0 + (sx1 - sx0) * urand();
     const double cim = sy0 + (sy1 - sy0) * urand();
+    if (quadratic) {
+      // The main cardioid and period-two bulb have bounded critical orbits.
+      const double u = cre - .25, q = u * u + cim * cim;
+      if (q * (q + u) < .25 * cim * cim || (cre + 1) * (cre + 1) + cim * cim < .0625)
+        continue;
+    }
     /* iterate z=0 under z^2+c, recording the orbit; if it escapes, splat it */
-    set_state_at(cur, 0, 0.0); set_state_at(cur, 1, 0.0);
-    for (size_t i = 2; i < n; ++i) set_state_at(cur, i, 0.0);
+    set_state_at(cur, 0, 0.0);
+    set_state_at(cur, 1, 0.0);
+    for (size_t i = 2; i < n; ++i)
+      set_state_at(cur, i, 0.0);
     /* the complex-quadratic preset reads c from the FIRST two params (cx,cy) */
-    if (app.param_values.size() >= 1) app.param_values[0] = cre;
-    if (app.param_values.size() >= 2) app.param_values[1] = cim;
+    if (!quadratic && app.param_values.size() >= 1)
+      app.param_values[0] = cre;
+    if (!quadratic && app.param_values.size() >= 2)
+      app.param_values[1] = cim;
     traj.clear();
     bool escaped = false;
+    double x = 0, y = 0;
     for (int it = 0; it < maxit; ++it) {
-      if (!step_map_state(app, cur, &nx, err, sizeof(err))) { escaped = false; break; }
-      const double xx = state_at(nx, 0), yy = state_at(nx, 1);
-      traj.emplace_back((float)xx, (float)yy);
-      if (!std::isfinite(xx) || xx * xx + yy * yy > R2) { escaped = true; break; }
-      std::swap(cur.v, nx.v); cur.t = nx.t;
+      if (quadratic) {
+        const double next_x = x * x - y * y + cre;
+        y = 2 * x * y + cim;
+        x = next_x;
+      } else {
+        if (!step_map_state(app, cur, &nx, err, sizeof(err)))
+          break;
+        x = state_at(nx, 0);
+        y = state_at(nx, 1);
+        std::swap(cur.v, nx.v);
+        cur.t = nx.t;
+      }
+      if (!(x * x + y * y <= R2)) {
+        escaped = true;
+        break;
+      }
+      traj.emplace_back(x, y);
     }
-    if (escaped) {
+    if (escaped && static_cast<int>(traj.size()) + 1 >= app.buddha_min_escape) {
       for (const auto &pt : traj) {
         if (!std::isfinite(pt.first) || !std::isfinite(pt.second) || pt.first < x0 || pt.first > x1 ||
             pt.second < y0 || pt.second > y1)
           continue;
         const int px = (int)((pt.first - x0) / (x1 - x0) * (W - 1) + 0.5);
         const int py = (int)((pt.second - y0) / (y1 - y0) * (H - 1) + 0.5);
-        if (px < 0 || px >= W || py < 0 || py >= H) continue;
+        if (px < 0 || px >= W || py < 0 || py >= H)
+          continue;
         uint32_t &cell = app.buddha_accum[(size_t)py * W + px];
-        cell++;
-        if (cell > app.buddha_max) app.buddha_max = cell;
+        if (cell < UINT32_MAX)
+          ++cell;
+        if (cell > app.buddha_max)
+          app.buddha_max = cell;
       }
     }
   }
   app.buddha_samples += batch;
-  app.param_values = saved; sync_param_values(app);
+  app.param_values = saved;
+  sync_param_values(app);
 
   /* map accumulated density -> colour. Use a robust high-percentile as the
    * white point (a few hot pixels shouldn't wash everything out) and a steep
@@ -5118,10 +5178,13 @@ void compute_buddhabrot(AppState &app, int W, int H, std::vector<uint32_t> &out,
     /* find ~99.5th percentile of nonzero counts as the white point */
     std::vector<uint32_t> nz;
     nz.reserve(npix / 4);
-    for (size_t i = 0; i < npix; ++i) if (app.buddha_accum[i]) nz.push_back(app.buddha_accum[i]);
+    for (size_t i = 0; i < npix; ++i)
+      if (app.buddha_accum[i])
+        nz.push_back(app.buddha_accum[i]);
     if (!nz.empty()) {
       size_t k = (size_t)(nz.size() * 0.995);
-      if (k >= nz.size()) k = nz.size() - 1;
+      if (k >= nz.size())
+        k = nz.size() - 1;
       std::nth_element(nz.begin(), nz.begin() + k, nz.end());
       hi = std::max<uint32_t>(1, nz[k]);
     }
@@ -5129,11 +5192,12 @@ void compute_buddhabrot(AppState &app, int W, int H, std::vector<uint32_t> &out,
   const double inv_hi = 1.0 / (double)hi;
   for (size_t i = 0; i < npix; ++i) {
     const uint32_t d = app.buddha_accum[i];
-    double t = (double)d * inv_hi;       /* 0..1 (clamped) against the white point */
-    if (t > 1.0) t = 1.0;
-    t = std::pow(t, 0.45);               /* lift faint filaments */
+    double t = (double)d * inv_hi; /* 0..1 (clamped) against the white point */
+    if (t > 1.0)
+      t = 1.0;
+    t = std::pow(t, 0.45); /* lift faint filaments */
     const uint8_t v = (uint8_t)(t * 255.0);
-    const uint8_t r = v;                 /* warm parchment */
+    const uint8_t r = v; /* warm parchment */
     const uint8_t g = (uint8_t)(v * 0.82);
     const uint8_t b = (uint8_t)(v * 0.55);
     out[i] = 0xff000000u | r | ((uint32_t)g << 8) | ((uint32_t)b << 16);
@@ -5457,20 +5521,24 @@ void render_fractal_background(AppState &app) {
     const bool reset = force || app.fractal_dirty;
     app.fractal_dirty = false;
     std::vector<uint32_t> img;
-    compute_buddhabrot(app, CW, CH, img, reset);
-    if (app.fractal_tex == 0) glGenTextures(1, &app.fractal_tex);
-    glBindTexture(GL_TEXTURE_2D, app.fractal_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, CW, CH, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    app.fractal_tex_w = CW; app.fractal_tex_h = CH;
+    if (reset || !app.buddha_paused) {
+      compute_buddhabrot(app, CW, CH, img, reset);
+      if (app.fractal_tex == 0)
+        glGenTextures(1, &app.fractal_tex);
+      glBindTexture(GL_TEXTURE_2D, app.fractal_tex);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, CW, CH, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      app.fractal_tex_w = CW;
+      app.fractal_tex_h = CH;
+    }
     if (app.fractal_tex != 0)
       draw->AddImage((ImTextureID)(uintptr_t)app.fractal_tex, origin, end, uv0, uv1);
     char bhud[256];
     std::snprintf(bhud, sizeof(bhud),
-                  "Buddhabrot (trajectory density of escaping orbits)  |  %ld samples  |  re [%.3g, %.3g]  im [%.3g, %.3g]",
+                  "Buddhabrot (trajectory density of escaping orbits)  |  %llu samples  |  re [%.3g, %.3g]  im [%.3g, %.3g]",
                   app.buddha_samples, app.fractal_xmin, app.fractal_xmax, app.fractal_ymin, app.fractal_ymax);
     draw->AddText(ImVec2(left + 10, top + 8.0f), IM_COL32(235, 235, 240, 235), bhud);
     draw->AddText(ImVec2(left + 10, top + 26.0f), IM_COL32(170, 170, 180, 220),
@@ -6833,6 +6901,27 @@ void build_bridge_geometry(AppState &app) {
   app.bridge_built = true;
 }
 
+// Use one representation of the cycle states and stability in both projections.
+template <class Project>
+void draw_periodic_curve(const dynsys::bridge::PeriodicBranch &branch, Project project) {
+  ImDrawList *draw = ImGui::GetBackgroundDrawList();
+  for (size_t i = 1; i < branch.points.size(); ++i) {
+    const auto &a = branch.points[i - 1], &b = branch.points[i];
+    const bool attracting = std::abs(b.multiplier) < 1;
+    const bool flip = (a.multiplier + 1) * (b.multiplier + 1) < 0;
+    for (int j = 0; j < branch.period; ++j) {
+      auto p = project(a.c, a.states[j]), q = project(b.c, b.states[j]);
+      if (attracting || i % 6 < 4)
+        draw->AddLine(p, q, attracting ? IM_COL32(83, 233, 157, 255) : IM_COL32(255, 136, 68, 255), 2.f);
+      if (flip) {
+        const double t = (-1 - a.multiplier) / (b.multiplier - a.multiplier);
+        draw->AddCircle({float(p.x + t * (q.x - p.x)), float(p.y + t * (q.y - p.y))}, 4, IM_COL32_WHITE, 12,
+                        1.5f);
+      }
+    }
+  }
+}
+
 void render_bridge_scene(AppState &app) {
   glViewport(0, 0, app.window_width, app.window_height);
   const float aspect = (float)app.window_width / std::max(1.0f, (float)app.window_height);
@@ -6956,6 +7045,18 @@ void render_bridge_scene(AppState &app) {
       glEnableVertexAttribArray(1);
     }
     glBindVertexArray(0);
+  }
+  if (proj_solid && app.show_periodic && (!app.julia_stack || app.slice_im == 0)) {
+    const auto display = ImGui::GetIO().DisplaySize;
+    draw_periodic_curve(app.periodic_branch, [&](double c, double x) {
+      const float wx = 13 * (app.julia_stack ? c - dynsys::bridge::center(app.bridge_family) : c);
+      const float wy = app.julia_stack ? 13 * x : -13 * (2. / 3.) * x;
+      vec4 v{wx, wy, 0, 1}, mv, eye, clip;
+      glm_mat4_mulv(model, v, mv);
+      glm_mat4_mulv(view, mv, eye);
+      glm_mat4_mulv(projection, eye, clip);
+      return ImVec2(display.x * (1 + clip[0] / clip[3]) / 2, display.y * (1 - clip[1] / clip[3]) / 2);
+    });
   }
   /* restore default GL state so the additive/no-depth bridge settings don't
    * leak into other views drawn later in the frame */
@@ -9787,6 +9888,11 @@ void render_family_background(AppState &app) {
                                                (end.y - start.y) / 2;
     draw->AddRectFilled({x, y}, {x + 1.6f, y + 1.6f}, IM_COL32(118, 204, 238, 200));
   }
+  if (app.show_periodic && app.slice_im == 0) {
+    draw_periodic_curve(app.periodic_branch,[&](double c,double z) {
+      return ImVec2(px(c),start.y+(1-(z-app.plane_offset[1].real())/app.plane_span[1])*(end.y-start.y)/2);
+    });
+  }
   if (app.family_fixed_points && app.slice_im == 0)
     draw_family_branches(app, draw, start, end);
   draw->AddLine({(float)px(app.slice_re), start.y}, {(float)px(app.slice_re), end.y}, gold);
@@ -10001,11 +10107,18 @@ void draw_gui(AppState &app) {
       else if (app.fractal_mode == AppState::FractalMode::ParameterSpace && app.params.size() == 1)
         ImGui::Text("Horizontal: %s   Vertical: initial %s", app.params[0].name.c_str(),
                     app.state_names[0].c_str());
-      else if (app.fractal_mode == AppState::FractalMode::Buddhabrot)
+      else if (app.fractal_mode == AppState::FractalMode::Buddhabrot) {
+        ImGui::Checkbox("Pause accumulation", &app.buddha_paused);
+        ImGui::SliderInt("Samples per frame", &app.buddha_batch, 1000, 40000);
+        if (ImGui::SliderInt("Minimum escape iteration", &app.buddha_min_escape, 1,
+                             std::max(20, app.fractal_max_iter)))
+          app.fractal_dirty = true;
+        if (ImGui::Button("Restart accumulation"))
+          app.fractal_dirty = true;
         ImGui::TextWrapped("Buddhabrot: accumulates the orbits of ESCAPING points into a density "
                            "map. It builds up and sharpens the longer you leave it. Best on the "
                            "complex-quadratic (Mandelbrot) system.");
-      else
+      } else
       ImGui::TextWrapped("Mandelbrot = which parameter values keep the start orbit bounded. "
                          "Filled Julia set = initial points with bounded orbits for the selected polynomial. "
                          "The Julia set is the boundary of the filled set for the polynomial families.");
@@ -10032,7 +10145,10 @@ void draw_gui(AppState &app) {
           ImGui::EndCombo();
         }
       }
-      if (ImGui::SliderInt("max iterations", &app.fractal_max_iter, 20, 2000)) app.fractal_dirty = true;
+      if (ImGui::SliderInt("max iterations", &app.fractal_max_iter, 20, 2000)) {
+        app.buddha_min_escape=std::min(app.buddha_min_escape,app.fractal_max_iter);
+        app.fractal_dirty=true;
+      }
       if (!complex_fractal_plane(app) && app.fractal_mode != AppState::FractalMode::Buddhabrot &&
           ImGui::Checkbox("Allow convergence beyond escape radius", &app.fractal_convergence))
         app.fractal_dirty = true;
@@ -10052,6 +10168,55 @@ void draw_gui(AppState &app) {
       if (ImGui::Button("Recompute")) app.fractal_dirty = true;
       ImGui::TextDisabled("Tip: load the 'Complex quadratic' preset for the classic Mandelbrot/Julia.");
     }
+  }
+
+  if ((app.active_view == AppState::ActiveView::FamilyPlanes ||
+       (app.active_view == AppState::ActiveView::Scene3DBridge &&
+        app.bridge_mode == AppState::BridgeMode::ProjectionSolid)) &&
+      ImGui::CollapsingHeader("Periodic branches")) {
+    ImGui::SliderInt("Primitive period", &app.trace_period, 2, 8);
+    ImGui::InputDouble("Seed parameter (real)", &app.trace_c, .01, .1, "%.8g");
+    ImGui::InputDouble("Seed state (real)", &app.trace_state, .01, .1, "%.8g");
+    if (ImGui::Button("Trace periodic branch")) {
+      const double mid = dynsys::bridge::center(app.bridge_family) + app.plane_offset[0].real();
+      app.periodic_branch =
+          dynsys::bridge::trace_periodic(app.bridge_family, app.trace_period, app.trace_c, app.trace_state,
+                                         mid - app.plane_span[0], mid + app.plane_span[0]);
+      const auto count = app.periodic_branch.points.size();
+      if (count > 1) {
+        app.show_periodic = true;
+        app.trace_status = "Period " + std::to_string(app.periodic_branch.period) + ", " +
+                           std::to_string(count) + " continuation samples.";
+      } else {
+        app.periodic_branch = {};
+        app.trace_status = "No branch resolved. Use a seed inside the plotted parameter range, near a cycle "
+                           "of the requested period.";
+      }
+    }
+    dynsys::bridge::FlipSeed flip{};
+    if (dynsys::bridge::branch_flip(app.periodic_branch, flip)) {
+      ImGui::Text("Flip near c = %.7g", flip.c);
+      if (2 * app.periodic_branch.period <= 8 && ImGui::Button("Trace doubled period")) {
+        const double mid = dynsys::bridge::center(app.bridge_family) + app.plane_offset[0].real();
+        auto daughter =
+            dynsys::bridge::doubled_branch(app.bridge_family, app.periodic_branch, mid - app.plane_span[0],
+                                           mid + app.plane_span[0], app.trace_c, app.trace_state);
+        if (!daughter.points.empty()) {
+          app.periodic_branch = std::move(daughter);
+          app.show_periodic = true;
+          app.trace_period = app.periodic_branch.period;
+          app.trace_status = "Following period " + std::to_string(app.trace_period) + " from the flip.";
+        } else
+          app.trace_status = "No nearby doubled branch resolved in this parameter range.";
+      }
+    }
+    if (!app.periodic_branch.points.empty())
+      ImGui::Checkbox("Show periodic branch", &app.show_periodic);
+    ImGui::TextWrapped("%s", app.trace_status.c_str());
+    ImGui::TextWrapped("Real parameter section. Green: attracting. Orange dashes: non-attracting. White "
+                       "rings: multiplier crossed -1.");
+    if (app.slice_im != 0)
+      ImGui::TextWrapped("Use Im(c) = 0 to see this branch on a Julia row or family diagram.");
   }
 
   if (app.active_view == AppState::ActiveView::FamilyPlanes ||
