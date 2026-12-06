@@ -24,5 +24,17 @@ int main() {
   assert(std::abs(step(Family::Power3, z, c) - (std::pow(z, 3) + c)) < 1e-12);
   assert(std::abs(step(Family::Power4, z, c) - (std::pow(z, 4) + c)) < 1e-12);
   assert(std::abs(step(Family::Sine, .5, .9) - Complex(.9)) < 1e-12);
+  for (Family f : {Family::Quadratic, Family::Power3, Family::Power4, Family::OddCubic, Family::Sine}) {
+    for (double state : {-.82, -.25, 0., .3, .71}) {
+      double parameter, slope;
+      if (!real_fixed_branch(f, state, parameter, slope))
+        return 1;
+      if (std::abs(step(f, state, parameter) - state) > 1e-12)
+        return 1;
+      const double h = 1e-6;
+      if (std::abs((step(f, state + h, parameter) - step(f, state - h, parameter)) / (2 * h) - slope) > 1e-8)
+        return 1;
+    }
+  }
   std::puts("Bridge family checks passed");
 }

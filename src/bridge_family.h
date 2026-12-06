@@ -91,6 +91,41 @@ inline int escape(Family f, Complex z, Complex c, int budget) {
   }
   return 0;
 }
+// Parameterize nontrivial real fixed points by their state. The odd
+// cubic and sine families also have a z=0 branch at every parameter.
+inline bool real_fixed_branch(Family f, double z, double &c, double &multiplier) {
+  switch (f) {
+  case Family::Quadratic:
+    c = z - z * z;
+    multiplier = 2 * z;
+    break;
+  case Family::Power3:
+    c = z - z * z * z;
+    multiplier = 3 * z * z;
+    break;
+  case Family::Power4:
+    c = z - z * z * z * z;
+    multiplier = 4 * z * z * z;
+    break;
+  case Family::OddCubic:
+    c = 1 + z * z;
+    multiplier = 1 - 2 * z * z;
+    break;
+  case Family::Sine: {
+    constexpr double pi = 3.141592653589793;
+    const double sn = std::sin(pi * z);
+    if (z != 0 && std::abs(sn) < 1e-14)
+      return false;
+    c = z == 0 ? 1 / pi : z / sn;
+    multiplier = c * pi * std::cos(pi * z);
+    break;
+  }
+  default:
+    return false;
+  }
+  return std::isfinite(c) && std::isfinite(multiplier);
+}
+
 inline double center(Family f) {
   if (f == Family::Quadratic)
     return -0.65;

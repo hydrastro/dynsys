@@ -97,6 +97,37 @@ flip marker to trace a period-two orbit, then click a pink point to open its
 cobweb. Iteration and residual tolerances limit what can be resolved close
 to a bifurcation.
 
+To read a cascade through a dense cloud, enable **Superimpose bifurcation
+cut** in the 3D bridge controls. **Show cut alone** isolates those samples.
+Both passes use the original 3D coordinates. The projection solid highlights
+its real parameter row, the Julia stack highlights the selected row, and
+the two-parameter sweep highlights its middle sampled slice.
+
+In **family**, choose **Real axis**, then **Real fixed-point branches** to
+show attracting branches in green and neutral or repelling branches in
+dashed orange. **Compare real basins** samples evenly spaced real initial
+states and shows the fraction reaching each detected attracting cycle.
+Hover a column for the counts. Try the cubic map at `c = 1.5` with seed
+interval ±1 to see the two symmetric attracting fixed points. Cycle IDs
+are nearest matches between adjacent parameter samples. The test checks
+periods up to eight, leaves inconclusive starts gray, and counts orbits
+crossing the cutoff separately. The fractions depend on the seed interval,
+number of starts, and transient length.
+
+**Orbit sampling** controls the number of parameter samples, transient
+steps and retained iterates for the family diagram and Julia stack. **Export
+visible orbit cut** writes the complex parameter, complex orbit value, and
+iteration of each retained point to CSV with the sampling settings.
+
+In **fractal**, Logistic, Cubic and Sine open their complex family portrait.
+Shift-click a parameter there to open its initial-state plane. Disable
+**Complex family plane** for the real parameter versus initial-state
+portrait. The vertical axis increases upwards by default and can be
+reversed. The Newton preset declares `fractal_test = convergence` to allow a
+large finite excursion before the orbit reaches a root. The same option is
+available to custom map models. Run `make test-fractal-renderer` in the
+native build environment to exercise the production pixel sampler.
+
 ## Build
 
 The Nix flake provides Dear ImGui, GLEW, GLFW, cglm, OpenGL/X libraries,

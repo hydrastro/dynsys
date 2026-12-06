@@ -41,6 +41,7 @@ extern "C" {
 
 #include "analysis.h"
 #include "bridge_family.h"
+#include "real_basins.h"
 #include "fixed_point.h"
 #include "expr_ir_ad.h"
 #include "cas_bridge.h"
@@ -527,6 +528,9 @@ struct AppState {
   uint32_t buddha_max = 1u;
   long buddha_samples = 0;
   uint32_t buddha_rng = 22695477u;
+  bool use_complex_extension = true;
+  bool fractal_axis_down = false;
+  bool fractal_uniform = false, fractal_convergence = false;
   int fractal_max_iter = 200;
   double fractal_escape_r = 4.0;
   bool fractal_smooth = true;
@@ -547,6 +551,9 @@ struct AppState {
    * GL_POINTS), independent of the live-orbit line strip. */
   GLuint bridge_vbo = 0, bridge_cbo = 0, bridge_vao = 0;
   int bridge_point_count = 0;
+  bool highlight_cut = false, isolate_cut = false;
+  GLuint cut_elements = 0;
+  std::vector<GLuint> cut_indices;
   bool bridge_built = false;
   int bridge_mandel_res = 420;   /* c-plane sampling resolution */
   int bridge_bif_slices = 900;   /* bifurcation parameter slices (denser curtain) */
@@ -574,6 +581,12 @@ struct AppState {
   std::complex<double> plane_offset[2]{};
   int plane_resolution[2]{};
   std::vector<Point2> tail_samples;
+  bool family_fixed_points = false, compare_real_basins = false;
+  std::vector<dynsys::bridge::BasinColumn> real_basins;
+  int basin_probe_seeds = 24;
+  double basin_probe_radius = 2., basin_probe_mid = NAN, basin_probe_span = NAN;
+  int family_discard = 240, family_keep = 48, family_columns = 640;
+  std::string family_export_status;
   double tail_im = NAN;
   Family plane_family[2]{Family::None,Family::None};
   std::complex<double> plane_parameter{};
@@ -1925,6 +1938,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
   bool explicit_mode = false;
   SystemMode next_mode = SystemMode::ODE;
   bool next_poincare_enabled = false;
+  bool next_fractal_convergence = false;
   bool next_view2d_set = false;
   double next_view2d[4] = {0, 0, 0, 0};
   node_t *next_section_body = nullptr;
@@ -2084,6 +2098,10 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
         next_plot3d_bodies[axis] = parse_expr(fields[axis], "line " + std::to_string(line_no + 1) + " plot3d axis");
         if (next_plot3d_bodies[axis] == nullptr) { arena_destroy(&next_arena); return false; }
       }
+      continue;
+    }
+    if (lhs == "fractal_test" && (rhs == "convergence" || rhs == "escape")) {
+      next_fractal_convergence = rhs == "convergence";
       continue;
     }
     if (lhs == "view2d" || lhs == "view") {
@@ -2357,6 +2375,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
   app.equations = std::move(next_equations);
   app.next_equations = std::move(next_next_equations);
   app.mode = next_mode;
+  app.fractal_convergence = next_fractal_convergence;
   /* leaving IFS (or recompiling as ODE/map): drop any IFS maps/expressions
    * so nothing stale lingers (their arena is freed too). */
   app.ifs_map_exprs.clear();
@@ -2573,7 +2592,12 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
    * the located equilibrium, its Jacobian/spectrum, and the saddle
    * separatrices were computed for the previous vector field. Clear
    * them. */
-  app.fractal_dirty = true; /* PHASE C: recompute the fractal image too */
+  app.fractal_view_init = false;
+  app.fractal_mode =
+      app.params.empty() ? AppState::FractalMode::StateSpace : AppState::FractalMode::ParameterSpace;
+  app.fractal_param_cx_index = 0;
+  app.fractal_param_cy_index = app.params.size() > 1 ? 1 : 0;
+  app.fractal_dirty = true;
   app.basin_dirty = true;   /* PHASE B/C: recompute basins for the new system */
   app.scan_dirty = true; app.scan_view_init = false; /* PHASE B: recompute 2-param scan */
   app.fixed_ready = false;
@@ -2648,6 +2672,7 @@ bool compile_system(AppState &app, const char *system_text, std::string *error) 
     app.plane_offset[0]=app.plane_offset[1]={};
     app.plane_resolution[0]=app.plane_resolution[1]=0;
     app.tail_im=NAN;
+    app.real_basins.clear();
     app.slice_im = 0;
     app.julia_stack = app.real_section = false;
     app.state_stack = app.single_attractor = false;
@@ -2863,7 +2888,7 @@ domega = 0 - sin(theta)
     {"Gingerbreadman map", "Discrete maps", "# Gingerbreadman map (piecewise-linear, chaotic)\nstate x, y\nmode = map\nview2d = -8, 8, -8, 8\nx_next = 1 - y + abs(x)\ny_next = x\n", {0.5,3.7,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Standard (Chirikov) map", "Discrete maps", "# Chirikov standard map on the cylinder\nstate theta, p\nmode = map\nparam K = 0.97 [0,5]\nview2d = 0, 6.2832, -3.1416, 3.1416\np_next = p + K * sin(theta)\ntheta_next = theta + p + K * sin(theta)\n", {3.0,0.1,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Tinkerbell map", "Discrete maps", "# Tinkerbell map\nstate x, y\nmode = map\nparam a = 0.9 [0,2]\nparam b = 0 - 0.6013 [-2,2]\nparam c = 2.0 [0,4]\nparam d = 0.5 [0,2]\nview2d = -1.5, 0.5, -1.8, 0.6\nx_next = x*x - y*y + a*x + b*y\ny_next = 2*x*y + c*x + d*y\n", {-0.72,-0.64,0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
-    {"Newton fractal (z^3 - 1)", "Fractals", "# Newton's method for z^3 = 1, as a 2D map.\n# Three roots -> three basins with fractal boundaries.\n# Switch to the 'basins' view after loading.\nstate x, y\nmode = map\nview2d = -2, 2, -2, 2\n# z^2 = a + i b\nx_next = x - ( ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(x*x-y*y)) + ( x*(2*x*y) + y*(x*x-y*y) )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\ny_next = y - ( ( x*(2*x*y) + y*(x*x-y*y) )*(3*(x*x-y*y)) - ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\n", {0.5,0.5,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
+    {"Newton fractal (z^3 - 1)", "Fractals", "# Newton's method for z^3 = 1, as a 2D map.\n# Three roots -> three basins with fractal boundaries.\nfractal_test = convergence\n# Switch to the 'basins' view after loading.\nstate x, y\nmode = map\nview2d = -2, 2, -2, 2\n# z^2 = a + i b\nx_next = x - ( ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(x*x-y*y)) + ( x*(2*x*y) + y*(x*x-y*y) )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\ny_next = y - ( ( x*(2*x*y) + y*(x*x-y*y) )*(3*(x*x-y*y)) - ( (x*(x*x-y*y) - y*(2*x*y)) - 1 )*(3*(2*x*y)) ) / ( 9*((x*x-y*y)*(x*x-y*y) + (2*x*y)*(2*x*y)) )\n", {0.5,0.5,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Complex quadratic (Mandelbrot/Julia)", "Fractals", "# z -> z^2 + c  (x+iy)^2 + (cx+i cy)\n# Fractal view: parameter space = Mandelbrot, state space = Julia.\nstate x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*x - y*y + cx\ny_next = 2*x*y + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Burning Ship fractal", "Fractals", "# Burning Ship: z -> (|Re z| + i|Im z|)^2 + c.\n# The absolute values break the symmetry and produce the famous 'ship'\n# silhouette with masts/antenna. Open the Fractal view (parameter space).\nstate x, y\nmode = map\nparam cx = 0 [-2.2, 1.2]\nparam cy = 0 [-2, 1]\nview2d = -2.2, 1.2, -2, 1\nx_next = abs(x)*abs(x) - abs(y)*abs(y) + cx\ny_next = 2*abs(x)*abs(y) + cy\n", {0.0,0.0,0.0,0}, 1.0, 1, Integrator::RK4,1.0f,0,0,0},
     {"Multibrot (z^3 + c)", "Fractals", "state x, y\nmode = map\nparam cx = 0 [-2,2]\nparam cy = 0 [-2,2]\nview2d = -2, 2, -2, 2\nx_next = x*(x*x-3*y*y)+cx\ny_next = y*(3*x*x-y*y)+cy\n", {0,0,0,0}, 1, 1, Integrator::RK4,1,0,0,0},
@@ -3876,16 +3901,7 @@ void reset_current_view(AppState &app) {
       app.tail_im=NAN;
       break;
     case AppState::ActiveView::Fractal:
-      if (app.params.empty()) {
-        /* state-space fractal (e.g. Newton): the plane is initial (x,y); use a
-         * symmetric window around the origin rather than the Mandelbrot box. */
-        app.fractal_xmin = -2.0; app.fractal_xmax = 2.0;
-        app.fractal_ymin = -2.0; app.fractal_ymax = 2.0;
-      } else {
-        app.fractal_xmin = -2.5; app.fractal_xmax = 1.0;
-        app.fractal_ymin = -1.5; app.fractal_ymax = 1.5;
-      }
-      app.fractal_dirty = true;
+      app.fractal_view_init = false;
       break;
     case AppState::ActiveView::Scene3D:
     case AppState::ActiveView::Scene3DBridge:
@@ -5078,7 +5094,9 @@ void compute_buddhabrot(AppState &app, int W, int H, std::vector<uint32_t> &out,
     }
     if (escaped) {
       for (const auto &pt : traj) {
-        if (pt.first < x0 || pt.first > x1 || pt.second < y0 || pt.second > y1) continue;
+        if (!std::isfinite(pt.first) || !std::isfinite(pt.second) || pt.first < x0 || pt.first > x1 ||
+            pt.second < y0 || pt.second > y1)
+          continue;
         const int px = (int)((pt.first - x0) / (x1 - x0) * (W - 1) + 0.5);
         const int py = (int)((pt.second - y0) / (y1 - y0) * (H - 1) + 0.5);
         if (px < 0 || px >= W || py < 0 || py >= H) continue;
@@ -5185,13 +5203,18 @@ struct ThreadStepper {
   }
 };
 
+bool complex_fractal_plane(const AppState &app) {
+  return app.use_complex_extension && app.state_names.size() == 1 && app.bridge_family != Family::None;
+}
+
 void compute_fractal_image(AppState &app, int W, int H, std::vector<uint32_t> &out, int step = 1) {
   if (W < 2) W = 2;
   if (H < 2) H = 2;
   if (step < 1) step = 1;
   out.assign((size_t)W * H, 0xff000000u);
   const size_t n = app.state_names.size();
-  if (n < 2) return; /* needs a 2D plane */
+  if (!n || (n == 1 && app.params.empty()))
+    return;
   if (app.mode != SystemMode::Map) return; /* escape-time is for maps */
 
   /* Honor the performance governor: when throttling, cap the per-pixel
@@ -5199,7 +5222,7 @@ void compute_fractal_image(AppState &app, int W, int H, std::vector<uint32_t> &o
    * on a heavy fractal can't lock up the frame. The progressive refine still
    * sharpens later once load drops and the throttle eases. */
   int maxit = std::max(10, app.fractal_max_iter);
-  if (app.perf_throttle > 0.02) {
+  if (step > 1 && app.perf_throttle > 0.02) {
     maxit = (int)(maxit * (1.0 - 0.75 * app.perf_throttle));
     if (maxit < 10) maxit = 10;
   }
@@ -5215,8 +5238,8 @@ void compute_fractal_image(AppState &app, int W, int H, std::vector<uint32_t> &o
   const int cxi = std::max(0, std::min(app.fractal_param_cx_index, (int)app.params.size() - 1));
   const int cyi = std::max(0, std::min(app.fractal_param_cy_index, (int)app.params.size() - 1));
 
-  /* Save params we will temporarily override (param mode, serial path only). */
-  std::vector<double> saved = app.param_values;
+  const int degree = app.bridge_family == Family::Power3 ? 3 : app.bridge_family == Family::Power4 ? 4 : 2;
+  const bool seed_axis = app.params.size() == 1;
 
   /* Per-pixel escape/convergence work for one row py, using a stepper `st` that
    * owns private eval scratch + a private parameter snapshot (so multiple
@@ -5229,29 +5252,61 @@ void compute_fractal_image(AppState &app, int W, int H, std::vector<uint32_t> &o
       for (size_t i = 0; i < n; ++i) sx[i] = state_at(app.start, i);
       if (param_mode) {
         st.set_param(cxi, a_re);
-        st.set_param(cyi, b_im);
+        if (seed_axis)
+          sx[0] = b_im;
+        else
+          st.set_param(cyi, b_im);
       } else {
         sx[0] = a_re; if (n > 1) sx[1] = b_im;
       }
       int it = 0; double r2 = 0.0;
       for (size_t i = 0; i < n; ++i) cur[i] = sx[i];
       bool escaped = false, converged = false; double conv_x = 0.0, conv_y = 0.0;
-      const bool allow_converge = app.params.empty();
-      for (; it < maxit; ++it) {
-        if (!st.map_step(cur.data(), nx.data())) { it = maxit; break; }
-        const double xx = nx[0], yy = (n > 1) ? nx[1] : 0.0;
-        r2 = xx * xx + yy * yy;
-        if (!std::isfinite(r2) || r2 > R2) { ++it; escaped = true; break; }
-        if (allow_converge) {
-          const double dx = xx - cur[0], dy = (n > 1) ? yy - cur[1] : 0.0;
-          if (dx * dx + dy * dy < 1e-20) { converged = true; conv_x = xx; conv_y = yy; ++it; break; }
+      const bool allow_converge = app.params.empty() || app.fractal_convergence;
+      if (complex_fractal_plane(app)) {
+        const std::complex<double> pixel(a_re, b_im);
+        const auto c = param_mode ? pixel : std::complex<double>(app.slice_re, app.slice_im);
+        auto z = param_mode ? dynsys::bridge::critical(app.bridge_family, c) : pixel;
+        const double limit = dynsys::bridge::radius_squared(app.bridge_family, c);
+        while (it < maxit) {
+          z = dynsys::bridge::step(app.bridge_family, z, c);
+          ++it;
+          r2 = std::norm(z);
+          if (!(r2 <= limit)) {
+            escaped = true;
+            break;
+          }
         }
-        std::swap(cur, nx);
-      }
+      } else
+        for (; it < maxit; ++it) {
+          if (!st.map_step(cur.data(), nx.data())) {
+            it = maxit;
+            break;
+          }
+          const double xx = nx[0], yy = (n > 1) ? nx[1] : 0.0;
+          r2 = xx * xx + yy * yy;
+          if (!std::isfinite(r2) || (!app.fractal_convergence && r2 > R2)) {
+            ++it;
+            escaped = true;
+            break;
+          }
+          if (allow_converge) {
+            const double dx = xx - cur[0], dy = (n > 1) ? yy - cur[1] : 0.0;
+            if (dx * dx + dy * dy < 1e-20) {
+              converged = true;
+              conv_x = xx;
+              conv_y = yy;
+              ++it;
+              break;
+            }
+          }
+          std::swap(cur, nx);
+        }
       uint32_t color = 0xff101014u;
-      if (escaped && it < maxit && r2 > R2) {
+      if (escaped) {
         double mu = it;
-        if (app.fractal_smooth && r2 > 1.0) mu = it + 1.0 - std::log(std::log(std::sqrt(r2))) / std::log(2.0);
+        if (app.fractal_smooth && std::isfinite(r2) && r2 > 1.0)
+          mu = it + 1.0 - std::log(std::log(std::sqrt(r2))) / std::log((double)degree);
         const double t = std::fmod(mu * 0.04, 1.0);
         color = fractal_palette(t < 0 ? t + 1.0 : t);
       } else if (converged) {
@@ -5295,47 +5350,77 @@ void compute_fractal_image(AppState &app, int W, int H, std::vector<uint32_t> &o
     ThreadStepper st; st.init(app);
     for (int py : rows) do_row(st, py);
   }
-  app.param_values = saved; /* restore (untouched on the parallel path) */
-  sync_param_values(app);
+  app.fractal_uniform = std::all_of(out.begin(), out.end(), [&](uint32_t color) { return color == out[0]; });
+}
+
+void frame_fractal(AppState &app) {
+  // Start the preview immediately after a model/mode change even at the same size.
+  app.fractal_tex_w = 0;
+  app.fractal_view_init = true;
+  app.fractal_dirty = true;
+  app.fractal_xmin = app.home_view_set ? app.home_x_min : -2.;
+  app.fractal_xmax = app.home_view_set ? app.home_x_max : 2.;
+  app.fractal_ymin = app.home_view_set ? app.home_y_min : -2.;
+  app.fractal_ymax = app.home_view_set ? app.home_y_max : 2.;
+  if (complex_fractal_plane(app)) {
+    const double center = app.fractal_mode == AppState::FractalMode::ParameterSpace
+                              ? dynsys::bridge::center(app.bridge_family)
+                              : 0.;
+    app.fractal_xmin = center - 2;
+    app.fractal_xmax = center + 2;
+    app.fractal_ymin = -2;
+    app.fractal_ymax = 2;
+  } else if (app.fractal_mode == AppState::FractalMode::ParameterSpace && app.params.size() == 1) {
+    const auto &param = app.params.front();
+    // Include starts just outside an invariant interval such as [0,1].
+    const double margin = .15 * (app.fractal_xmax - app.fractal_xmin);
+    app.fractal_ymin = app.fractal_xmin - margin;
+    app.fractal_ymax = app.fractal_xmax + margin;
+    if (param.has_range && param.min_value < param.max_value) {
+      app.fractal_xmin = param.min_value;
+      app.fractal_xmax = param.max_value;
+    }
+  }
 }
 
 void render_fractal_background(AppState &app) {
-  const float w = (float)app.window_width, h = (float)app.window_height;
   ImDrawList *draw = ImGui::GetBackgroundDrawList();
-  draw->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(10, 10, 14, 255));
-
-  if (app.state_names.size() < 2 || app.mode != SystemMode::Map) {
-    draw->AddText(ImVec2(20, 48), IM_COL32(220, 220, 230, 230),
-                  "Fractal view needs a 2D MAP. Load the 'Complex quadratic' preset");
-    draw->AddText(ImVec2(20, 66), IM_COL32(220, 220, 230, 230),
-                  "(Mandelbrot/Julia), or any 2D map in map mode.");
+  draw->AddRectFilled({0, 0}, ImGui::GetIO().DisplaySize, IM_COL32(10, 10, 14, 255));
+  if (!app.fractal_view_init)
+    frame_fractal(app);
+  const float left = app.show_side_panel && !app.capturing_clean ? app.panel_x1 : 0.f;
+  const float top = app.capturing_clean ? 0.f : app.window_toolbar_h;
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const float avail_w = std::max(1.f, display.x - left), avail_h = std::max(1.f, display.y - top);
+  const double xrange = app.fractal_xmax - app.fractal_xmin, yrange = app.fractal_ymax - app.fractal_ymin;
+  if (!(xrange > 0 && yrange > 0 && std::isfinite(xrange) && std::isfinite(yrange))) {
+    draw->AddText({left + 10, top + 8}, IM_COL32(255, 215, 120, 255),
+                  "Fractal view requires finite, increasing axis limits.");
     return;
   }
-
-  /* init view once from the configured window */
-  if (!app.fractal_view_init) {
-    app.fractal_view_init = true;
-    if (app.params.empty()) {
-      /* No-parameter maps (Newton) are state-space fractals; default to a
-       * symmetric window around the origin so the basins are framed. */
-      app.fractal_mode = AppState::FractalMode::StateSpace;
-      app.fractal_xmin = -2.0; app.fractal_xmax = 2.0;
-      app.fractal_ymin = -2.0; app.fractal_ymax = 2.0;
-    } else if (app.home_view_set) {
-      /* Use the preset's view2d window so fractals like Burning Ship / Multibrot
-       * open framed on their actual structure rather than the Mandelbrot box. */
-      app.fractal_xmin = app.home_x_min; app.fractal_xmax = app.home_x_max;
-      app.fractal_ymin = app.home_y_min; app.fractal_ymax = app.home_y_max;
-    }
-    app.fractal_dirty = true;
-  }
-
+  const double scale = std::min(avail_w / xrange, avail_h / yrange);
+  const float w = std::max(1.f, (float)(xrange * scale)), h = std::max(1.f, (float)(yrange * scale));
+  const ImVec2 origin(left + (avail_w - w) / 2, top + (avail_h - h) / 2), end(origin.x + w, origin.y + h);
+  const ImVec2 uv0(0, app.fractal_axis_down ? 0 : 1), uv1(1, app.fractal_axis_down ? 1 : 0);
   /* interaction: pan/zoom the complex window; mark dirty to recompute */
   ImGuiIO &io = ImGui::GetIO();
-  if (!io.WantCaptureMouse) {
-    auto invx = [&](float pxf){ return app.fractal_xmin + (double)pxf / w * (app.fractal_xmax - app.fractal_xmin); };
-    auto invy = [&](float pyf){ return app.fractal_ymin + (double)pyf / h * (app.fractal_ymax - app.fractal_ymin); };
-    if (const double ticks = plot_zoom_ticks()) {
+  if (!io.WantCaptureMouse && ImGui::IsMouseHoveringRect(origin, end, false)) {
+    auto invx = [&](float pxf) {
+      return app.fractal_xmin + (pxf - origin.x) / w * (app.fractal_xmax - app.fractal_xmin);
+    };
+    auto invy = [&](float pyf) {
+      return app.fractal_ymin + (app.fractal_axis_down ? (pyf - origin.y) / h : (end.y - pyf) / h) * yrange;
+    };
+    if (complex_fractal_plane(app) && io.KeyShift && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        app.fractal_mode == AppState::FractalMode::ParameterSpace) {
+      app.slice_re = invx(io.MousePos.x);
+      app.slice_im = invy(io.MousePos.y);
+      app.bridge_built = false;
+      app.fractal_mode = AppState::FractalMode::StateSpace;
+      frame_fractal(app);
+    }
+    if (const double ticks = plot_zoom_ticks(); ticks && (ticks < 0 || (xrange > 1e-13 && yrange > 1e-13)) &&
+                                                (ticks > 0 || (xrange < 1e12 && yrange < 1e12))) {
       const double mx = invx(io.MousePos.x), my = invy(io.MousePos.y);
       const double f = std::pow(0.8, ticks);
       app.fractal_xmin = mx + (app.fractal_xmin - mx) * f;
@@ -5348,10 +5433,10 @@ void render_fractal_background(AppState &app) {
       const double ddx = (double)io.MouseDelta.x / w * (app.fractal_xmax - app.fractal_xmin);
       const double ddy = (double)io.MouseDelta.y / h * (app.fractal_ymax - app.fractal_ymin);
       app.fractal_xmin -= ddx; app.fractal_xmax -= ddx;
-      app.fractal_ymin -= ddy; app.fractal_ymax -= ddy;
+      app.fractal_ymin += app.fractal_axis_down ? -ddy : ddy;
+      app.fractal_ymax += app.fractal_axis_down ? -ddy : ddy;
       app.fractal_dirty = true;
     }
-
   }
 
   /* (re)compute the image at a capped resolution. Two refinements for a
@@ -5361,11 +5446,12 @@ void render_fractal_background(AppState &app) {
    *  - Progressive: after the wait, render a coarse pass (step 8) for
    *    instant feedback, then refine 8->4->2->1 on successive frames. This
    *    removes the long stall on the first paint / after a big zoom. */
-  const int CW = std::min(app.window_width, 900);
-  const int CH = std::min(app.window_height, 700);
+  const int CW = std::clamp((int)std::ceil(w * io.DisplayFramebufferScale.x), 2, 900);
+  const int CH = std::clamp((int)std::ceil(h * io.DisplayFramebufferScale.y), 2, 700);
   const bool force = (app.fractal_tex == 0 || app.fractal_tex_w != CW || app.fractal_tex_h != CH);
 
-  if (app.fractal_mode == AppState::FractalMode::Buddhabrot) {
+  if (app.fractal_mode == AppState::FractalMode::Buddhabrot && app.state_names.size() >= 2 &&
+      app.params.size() >= 2) {
     /* Buddhabrot accumulates over frames: reset when the view changed, then add
      * a batch of samples each frame so the figure sharpens as you watch. */
     const bool reset = force || app.fractal_dirty;
@@ -5381,13 +5467,13 @@ void render_fractal_background(AppState &app) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     app.fractal_tex_w = CW; app.fractal_tex_h = CH;
     if (app.fractal_tex != 0)
-      draw->AddImage((ImTextureID)(uintptr_t)app.fractal_tex, ImVec2(0, 0), ImVec2(w, h));
+      draw->AddImage((ImTextureID)(uintptr_t)app.fractal_tex, origin, end, uv0, uv1);
     char bhud[256];
     std::snprintf(bhud, sizeof(bhud),
                   "Buddhabrot (trajectory density of escaping orbits)  |  %ld samples  |  re [%.3g, %.3g]  im [%.3g, %.3g]",
                   app.buddha_samples, app.fractal_xmin, app.fractal_xmax, app.fractal_ymin, app.fractal_ymax);
-    draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), bhud);
-    draw->AddText(ImVec2(14, app.window_toolbar_h + 26.0f), IM_COL32(170, 170, 180, 220),
+    draw->AddText(ImVec2(left + 10, top + 8.0f), IM_COL32(235, 235, 240, 235), bhud);
+    draw->AddText(ImVec2(left + 10, top + 26.0f), IM_COL32(170, 170, 180, 220),
                   "accumulates as you watch (longer = sharper).  drag: pan   wheel or +/-: zoom");
     return;
   }
@@ -5414,17 +5500,22 @@ void render_fractal_background(AppState &app) {
   }
 
   if (app.fractal_tex != 0)
-    draw->AddImage((ImTextureID)(uintptr_t)app.fractal_tex, ImVec2(0, 0), ImVec2(w, h));
+    draw->AddImage((ImTextureID)(uintptr_t)app.fractal_tex, origin, end, uv0, uv1);
 
   const char *mode = app.fractal_mode == AppState::FractalMode::ParameterSpace
-                         ? "parameter space (Mandelbrot-type: orbit of the start point)"
+                         ? (complex_fractal_plane(app) ? dynsys::bridge::name(app.bridge_family)
+                            : app.params.size() == 1   ? "parameter vs initial state"
+                                                       : "parameter space")
                          : "state space (Julia-type: sweeping the initial condition)";
   char hud[256];
   std::snprintf(hud, sizeof(hud), "Fractal — %s   |  re [%.4g, %.4g]  im [%.4g, %.4g]  iters %d",
                 mode, app.fractal_xmin, app.fractal_xmax, app.fractal_ymin, app.fractal_ymax, app.fractal_max_iter);
-  draw->AddText(ImVec2(14, app.window_toolbar_h + 8.0f), IM_COL32(235, 235, 240, 235), hud);
+  draw->AddText(ImVec2(left + 10, top + 8.0f), IM_COL32(235, 235, 240, 235), hud);
+  if (app.fractal_uniform)
+    draw->AddText({left + 10, top + 27}, IM_COL32(255, 215, 120, 255),
+                  "All sampled pixels have one color. Try Reset view or change the parameter or seed.");
   if (!io.WantCaptureMouse)
-    draw->AddText(ImVec2(14, h - 24), IM_COL32(150, 150, 160, 200),
+    draw->AddText(ImVec2(left + 10, display.y - 22), IM_COL32(150, 150, 160, 200),
                   "drag: pan   wheel or +/-: zoom   (set mode/params/iterations in the Setup tab)");
 }
 
@@ -6169,9 +6260,58 @@ inline void period_color(int period, float *r, float *g, float *b) {
 }
 }  // namespace bridge_detail
 
+template <class Sink> void sample_family_row(const AppState &app, Sink sink) {
+  using namespace dynsys::bridge;
+  const double mid = center(app.bridge_family) + app.plane_offset[0].real();
+  std::vector<Complex> tail(app.family_keep);
+  for (int i = 0; i < app.family_columns; ++i) {
+    const Complex c(mid + app.plane_span[0] * (2. * i / (app.family_columns - 1) - 1), app.slice_im);
+    auto z = critical(app.bridge_family, c);
+    const double limit = radius_squared(app.bridge_family, c);
+    const int steps = app.family_discard + app.family_keep;
+    int j = 0;
+    for (; j < steps; ++j) {
+      z = step(app.bridge_family, z, c);
+      if (!(std::norm(z) <= limit))
+        break;
+      if (j >= app.family_discard)
+        tail[j - app.family_discard] = z;
+    }
+    if (j == steps)
+      for (int k = 0; k < app.family_keep; ++k)
+        sink(c, tail[k], app.family_discard + k + 1);
+  }
+}
+
+void export_family_row(AppState &app) {
+  FILE *out = std::fopen(app.export_path, "w");
+  if (!out) {
+    app.family_export_status = "Could not open CSV path.";
+    return;
+  }
+  std::fprintf(out, "family,columns,discard,keep,c_re,c_im,iteration,z_re,z_im\n");
+  size_t count = 0;
+  sample_family_row(app, [&](auto c, auto z, int iteration) {
+    std::fprintf(out, "%s,%d,%d,%d,%.17g,%.17g,%d,%.17g,%.17g\n", dynsys::bridge::name(app.bridge_family),
+                 app.family_columns, app.family_discard, app.family_keep, c.real(), c.imag(), iteration,
+                 z.real(), z.imag());
+    ++count;
+  });
+  const bool failed = std::ferror(out);
+  const int closed = std::fclose(out);
+  app.family_export_status = failed || closed
+                                 ? "CSV write failed."
+                                 : "Saved " + std::to_string(count) + " orbit samples to " + app.export_path;
+}
+
 void build_bridge_geometry(AppState &app) {
   std::vector<Point> pts;
   std::vector<float> cols;
+  app.cut_indices.clear();
+  auto mark_cut = [&](size_t first) {
+    for (size_t i = first; i < pts.size(); ++i)
+      app.cut_indices.push_back(static_cast<GLuint>(i));
+  };
   pts.reserve(200000);
   cols.reserve(600000);
 
@@ -6286,6 +6426,7 @@ void build_bridge_geometry(AppState &app) {
       if (p2) { p2->value = app.bridge_p2_min + v * (app.bridge_p2_max - app.bridge_p2_min); }
       for (int xi = 0; xi < xslices; ++xi) {
         if(stack && app.single_attractor && xi>0) break;
+        const size_t first = pts.size();
         const double u = stack && app.single_attractor ? app.attractor_slice : (double)xi/(xslices-1);
         p1->value = app.bif_start + u * (app.bif_end - app.bif_start);
         sync_param_values(app); /* IR reads param_values, not ->value */
@@ -6354,6 +6495,10 @@ void build_bridge_geometry(AppState &app) {
             }
           }
         }
+        // Choose one sampled secondary parameter, or one sampled attractor.
+        if (zi == zslices / 2 &&
+            (!stack || app.single_attractor || xi == std::lround(app.attractor_slice * (xslices - 1))))
+          mark_cut(first);
       }
     }
     p1->value = p1_old; if (p2) p2->value = p2_old; sync_param_values(app);
@@ -6421,23 +6566,12 @@ void build_bridge_geometry(AppState &app) {
       };
       if (app.slice_cloud) {
         for (int i = 0; i < 33; ++i)
-          slice(pos_x - 2 + i / 8., false);
+          slice(pos_x + app.plane_offset[0].real() + app.plane_span[0] * (i / 16. - 1), false);
         slice(app.slice_re, true);
       }
-      if (app.slice_orbits)
-        for (int i = 0; i <= 640; ++i) {
-          const double a = pos_x - 2 + i / 160.;
-          const std::complex<double> c(a, app.slice_im);
-          auto z = dynsys::bridge::critical(family, c);
-          const double limit = dynsys::bridge::radius_squared(family, c);
-          for (int j = 0; j < 320; ++j) {
-            z = dynsys::bridge::step(family, z, c);
-            if (!(std::norm(z) <= limit))
-              break;
-            if (j >= 256)
-              emit(a, z, .9f, .42f, .08f);
-          }
-        }
+      const size_t first_orbit = pts.size();
+      sample_family_row(app, [&](auto c, auto z, int) { emit(c.real(), z, .9f, .42f, .08f); });
+      mark_cut(first_orbit);
     } else {
       const int density = std::max(60, app.bridge_mandel_res / 4); /* voxels per unit */
       int nx = (int)(density * box_x);
@@ -6514,6 +6648,7 @@ void build_bridge_geometry(AppState &app) {
             pg = g;
             pb = g;
           }
+          const size_t first = pts.size();
           const float fx = W(c_re), fz = W(c_im);
           /* dim each point so additive blending accumulates to the right
            * brightness where many orbit points overlap (rather than clipping). */
@@ -6525,10 +6660,14 @@ void build_bridge_geometry(AppState &app) {
             cols.push_back(pg * dim);
             cols.push_back(pb * dim);
           }
+          if (vz == nz / 2)
+            mark_cut(first);
         }
       }
     }
-    app.bridge_point_count = (int)pts.size();
+    app.bridge_point_count = static_cast<int>(pts.size());
+    if (app.julia_stack && !app.slice_orbits)
+      app.bridge_point_count -= static_cast<int>(app.cut_indices.size());
     if (pts.empty()) { app.bridge_built = true; return; }
     if (app.bridge_vao == 0) glGenVertexArrays(1, &app.bridge_vao);
     if (app.bridge_vbo == 0) glGenBuffers(1, &app.bridge_vbo);
@@ -6627,6 +6766,7 @@ void build_bridge_geometry(AppState &app) {
       const int per = app.bridge_color_by_period ? logistic_period(r, 2000, 64) : 0;
       float pr = 0.5f, pg = 0.5f, pb = 0.5f;
       if (app.bridge_color_by_period) bridge_detail::period_color(per > 64 ? 0 : per, &pr, &pg, &pb);
+      const size_t first = pts.size();
       for (int k = 0; k < keep; ++k) {
         x = r * x * (1.0 - x);
         if (!std::isfinite(x)) break;
@@ -6645,6 +6785,7 @@ void build_bridge_geometry(AppState &app) {
           cols.push_back(0.9f - 0.6f * t);
         }
       }
+      mark_cut(first);
       /* periodic-window droplines: in a low-period window, drop a faint line
        * from the cascade down to the real-axis floor at the same c, visually
        * tying the window to the bulb it sits above. */
@@ -6700,6 +6841,15 @@ void render_bridge_scene(AppState &app) {
     app.bridge_built=false;
   if (!app.bridge_built) {
     build_bridge_geometry(app);
+    if (!app.cut_indices.empty()) {
+      if (!app.cut_elements)
+        glGenBuffers(1, &app.cut_elements);
+      glBindVertexArray(app.bridge_vao);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, app.cut_elements);
+      glBufferData(GL_ELEMENT_ARRAY_BUFFER, app.cut_indices.size() * sizeof(GLuint), app.cut_indices.data(),
+                   GL_STATIC_DRAW);
+      glBindVertexArray(0);
+    }
     app.bridge_parameters=app.param_values;
   }
 
@@ -6785,9 +6935,26 @@ void render_bridge_scene(AppState &app) {
   glUniformMatrix4fv(glGetUniformLocation(app.shader_program, "view"), 1, GL_FALSE, (float *)view);
   glUniformMatrix4fv(glGetUniformLocation(app.shader_program, "projection"), 1, GL_FALSE, (float *)projection);
 
-  if (app.bridge_point_count > 0 && app.bridge_vao != 0) {
+  if (app.bridge_vao && (app.bridge_point_count > 0 || (app.highlight_cut && !app.cut_indices.empty()))) {
     glBindVertexArray(app.bridge_vao);
-    glDrawArrays(GL_POINTS, 0, app.bridge_point_count);
+    if (!app.highlight_cut || !app.isolate_cut)
+      glDrawArrays(GL_POINTS, 0, app.bridge_point_count);
+    if (app.highlight_cut && !app.cut_indices.empty()) {
+      // Draw the same vertices after the body, using a dark outline so the
+      // section is legible against additive clouds and against a dark floor.
+      glDisable(GL_BLEND);
+      glDisable(GL_DEPTH_TEST);
+      glDisableVertexAttribArray(1);
+      const auto count = static_cast<GLsizei>(app.cut_indices.size());
+      glVertexAttrib3f(1, .035f, .025f, .015f);
+      glPointSize(5.f);
+      glDrawElements(GL_POINTS, count, GL_UNSIGNED_INT, nullptr);
+      glVertexAttrib3f(1, 1.f, .77f, .20f);
+      glPointSize(2.f);
+      glDrawElements(GL_POINTS, count, GL_UNSIGNED_INT, nullptr);
+      glPointSize(1.f);
+      glEnableVertexAttribArray(1);
+    }
     glBindVertexArray(0);
   }
   /* restore default GL state so the additive/no-depth bridge settings don't
@@ -9384,6 +9551,95 @@ void draw_top_toolbar(AppState &app) {
   ImGui::End();
 }
 
+void draw_real_basins(AppState &app, ImDrawList *draw, ImVec2 lo, ImVec2 hi, double mid, double span) {
+  using namespace dynsys::bridge;
+  const int columns = std::clamp((int)((hi.x - lo.x) / 3), 32, 240);
+  if ((int)app.real_basins.size() != columns || app.basin_probe_mid != mid || app.basin_probe_span != span) {
+    app.real_basins.clear();
+    int next_id = 0;
+    for (int i = 0; i < columns; ++i) {
+      const double c = mid + span * (2. * (i + .5) / columns - 1);
+      auto col = real_basin_column(app.bridge_family, c, -app.basin_probe_radius, app.basin_probe_radius,
+                                   app.basin_probe_seeds, app.family_discard);
+      if (i)
+        match_real_cycles(app.real_basins.back().cycles, col.cycles, next_id,
+                          std::min(.2, 2 * std::sqrt(span / columns)));
+      else
+        for (auto &cycle : col.cycles)
+          cycle.id = ++next_id;
+      app.real_basins.push_back(std::move(col));
+    }
+    app.basin_probe_mid = mid;
+    app.basin_probe_span = span;
+  }
+  draw->AddText({lo.x, lo.y - 17}, IM_COL32_WHITE,
+                "Real starts: attracting cycles by color, unresolved gray, outside cutoff black");
+  for (int i = 0; i < columns; ++i) {
+    const auto &col = app.real_basins[i];
+    const float x = lo.x + (hi.x - lo.x) * i / columns, right = lo.x + (hi.x - lo.x) * (i + 1) / columns;
+    int hits = 0;
+    auto band = [&](int count, ImU32 color) {
+      float y = hi.y - (hi.y - lo.y) * hits / app.basin_probe_seeds;
+      hits += count;
+      if (count)
+        draw->AddRectFilled({x, hi.y - (hi.y - lo.y) * hits / app.basin_probe_seeds}, {right, y}, color);
+    };
+    for (const auto &cycle : col.cycles)
+      band(cycle.hits, fractal_palette(std::fmod(.618033989 * cycle.id, 1.)));
+    band(col.unresolved, IM_COL32(105, 111, 120, 255));
+    band(col.outside, IM_COL32(22, 23, 26, 255));
+  }
+  if (!ImGui::GetIO().WantCaptureMouse && ImGui::IsMouseHoveringRect(lo, hi, false)) {
+    const int i =
+        std::clamp((int)((ImGui::GetIO().MousePos.x - lo.x) * columns / (hi.x - lo.x)), 0, columns - 1);
+    const auto &col = app.real_basins[i];
+    ImGui::BeginTooltip();
+    ImGui::Text("c = %.6g, %d starts", col.c, app.basin_probe_seeds);
+    for (auto &cycle : col.cycles)
+      ImGui::Text("Cycle %d, period %d: %d/%d (%.1f%%)", cycle.id, cycle.period, cycle.hits,
+                  app.basin_probe_seeds, 100. * cycle.hits / app.basin_probe_seeds);
+    ImGui::Text("Unresolved %d, outside cutoff %d", col.unresolved, col.outside);
+    ImGui::EndTooltip();
+  }
+}
+
+void draw_family_branches(const AppState &app, ImDrawList *draw, ImVec2 lo, ImVec2 hi) {
+  const Family family = app.bridge_family;
+  const double cm = dynsys::bridge::center(family) + app.plane_offset[0].real();
+  const double zm = app.plane_offset[1].real();
+  const double cs = app.plane_span[0], zs = app.plane_span[1];
+  auto screen = [&](double c, double z) {
+    return ImVec2(lo.x + (hi.x - lo.x) * (1 + (c - cm) / cs) / 2,
+                  lo.y + (hi.y - lo.y) * (1 - (z - zm) / zs) / 2);
+  };
+  auto segment = [&](ImVec2 a, ImVec2 b, double multiplier, int i) {
+    const bool stable = std::abs(multiplier) < 1;
+    if (stable || (i / 4) % 2 == 0)
+      draw->AddLine(a, b, stable ? IM_COL32(97, 229, 150, 255) : IM_COL32(255, 154, 91, 255), 2.f);
+  };
+  const int count = std::clamp((int)(hi.y - lo.y) * 2, 256, 2000);
+  bool have_previous = false;
+  double prev_z = 0, prev_c = 0;
+  for (int i = 0; i <= count; ++i) {
+    const double u = 2. * i / count - 1;
+    const double z = zm + zs * u;
+    double c = 0, multiplier = 0;
+    const bool valid = dynsys::bridge::real_fixed_branch(family, z, c, multiplier);
+    // Break the c(z) curve at poles of the sine parameterization.
+    const bool pole = family == Family::Sine && std::floor(z) != std::floor(prev_z) && std::floor(z) != 0;
+    if (valid && have_previous && !pole && std::min(c, prev_c) <= cm + cs && std::max(c, prev_c) >= cm - cs)
+      segment(screen(prev_c, prev_z), screen(c, z), multiplier, i);
+    prev_c = c;
+    prev_z = z;
+    have_previous = valid;
+    if (i && (family == Family::OddCubic || family == Family::Sine)) {
+      const double a = cm + cs * u;
+      const double slope = family == Family::Sine ? a * 3.141592653589793 : a;
+      segment(screen(a - 2 * cs / count, 0), screen(a, 0), slope, i);
+    }
+  }
+}
+
 void render_family_background(AppState &app) {
   using namespace dynsys::bridge;
   const auto family = app.bridge_family;
@@ -9400,7 +9656,9 @@ void render_family_background(AppState &app) {
     draw->AddText({left, top}, text, "Hide controls for more plot space.");
     return;
   }
-  const float size = std::min((width - 18) / 2, height * .52f);
+  const bool want_basins = app.compare_real_basins && app.slice_im == 0;
+  const float plane_height = want_basins ? std::max(64.f, height - 212.f) : height;
+  const float size = std::min({(width - 18) / 2, height * .52f, plane_height});
   char title[160];
   std::snprintf(title, sizeof(title), "%s     c = %.5g %+.5gi", name(family), app.slice_re, app.slice_im);
   draw->AddText({left, top}, text, title);
@@ -9478,7 +9736,9 @@ void render_family_background(AppState &app) {
     draw->PopClipRect();
   }
   // Sample the very same horizontal cut marked on the parameter plane.
-  const ImVec2 start(left, top + size + 78), end(window.x - 18, window.y - 32);
+  const ImVec2 start(left, top + size + 78);
+  const bool basins = want_basins && window.y - start.y > 145;
+  const ImVec2 end(window.x - 18, window.y - (basins ? 100 : 32));
   if (end.y <= start.y)
     return;
   if (!io.WantCaptureMouse && ImGui::IsMouseHoveringRect(start, end, false)) {
@@ -9507,17 +9767,7 @@ void render_family_background(AppState &app) {
   if (app.tail_im != app.slice_im) {
     app.tail_im = app.slice_im;
     app.tail_samples.clear();
-    for (int i = 0; i < 640; ++i) {
-      Complex c(mid + span * (2. * i / 639 - 1), app.slice_im), z = critical(family, c);
-      const double limit = radius_squared(family, c);
-      for (int j = 0; j < 288; ++j) {
-        z = step(family, z, c);
-        if (!(std::norm(z) <= limit))
-          break;
-        if (j >= 240)
-          app.tail_samples.push_back({c.real(), z.real()});
-      }
-    }
+    sample_family_row(app, [&](auto c, auto z, int) { app.tail_samples.push_back({c.real(), z.real()}); });
   }
   draw->AddRect(start, end, IM_COL32(65, 75, 90, 255));
   draw->PushClipRect(start, end, true);
@@ -9537,8 +9787,14 @@ void render_family_background(AppState &app) {
                                                (end.y - start.y) / 2;
     draw->AddRectFilled({x, y}, {x + 1.6f, y + 1.6f}, IM_COL32(118, 204, 238, 200));
   }
+  if (app.family_fixed_points && app.slice_im == 0)
+    draw_family_branches(app, draw, start, end);
   draw->AddLine({(float)px(app.slice_re), start.y}, {(float)px(app.slice_re), end.y}, gold);
   draw->PopClipRect();
+  if (basins) {
+    draw_real_basins(app, draw, {left, end.y + 26}, {end.x, window.y - 32}, mid, span);
+    return;
+  }
   draw->AddText(
       {left, end.y + 3}, text,
       "Height: Re(z)   |   Click parameter to select; wheel or +/- to zoom; right-drag to pan a plane.");
@@ -9708,29 +9964,44 @@ void draw_gui(AppState &app) {
       (!app.params.empty() || app.state_names.size() >= 2)) {
     /* State-space (Julia) needs 2 state variables. For a 1-D map only
      * parameter-space is meaningful, so force it and disable the toggle. */
-    const bool can_state_space = (app.state_names.size() >= 2);
+    if (app.state_names.size() == 1 && app.bridge_family != Family::None &&
+        ImGui::Checkbox("Complex family plane", &app.use_complex_extension)) {
+      app.fractal_mode = AppState::FractalMode::ParameterSpace;
+      frame_fractal(app);
+    }
+    const bool can_state_space = app.state_names.size() >= 2 || complex_fractal_plane(app);
     const bool can_buddha = (app.state_names.size() >= 2 && app.params.size() >= 2);
     if (!can_state_space) app.fractal_mode = AppState::FractalMode::ParameterSpace;
+    if (app.params.empty())
+      app.fractal_mode = AppState::FractalMode::StateSpace;
     if (ImGui::CollapsingHeader("Fractal", ImGuiTreeNodeFlags_DefaultOpen)) {
       int mode = (int)app.fractal_mode;
       const char *modes[] = {"parameter space (Mandelbrot-type)", "state space (Julia-type)",
                              "Buddhabrot (trajectory density)"};
       const int nmodes = can_buddha ? 3 : 2;
-      if (!can_state_space) ImGui::BeginDisabled();
+      if (!can_state_space || app.params.empty())
+        ImGui::BeginDisabled();
       if (ImGui::Combo("mode", &mode, modes, nmodes)) {
         app.fractal_mode = (AppState::FractalMode)mode;
-        app.fractal_dirty = true;
+        frame_fractal(app);
       }
-      if (!can_state_space) {
+      if (!can_state_space || app.params.empty()) {
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("State-space (Julia) needs 2 state variables; this 1-D map only has parameter-space.");
+          ImGui::SetTooltip("The model determines the available parameter and initial-state axes.");
       }
       if (app.bridge_family!=Family::None && ImGui::Button("Explore linked Julia planes")) {
         app.active_view=AppState::ActiveView::FamilyPlanes;
         app.bridge_built=app.bridge_cam_init=false;
       }
-      if (app.fractal_mode == AppState::FractalMode::Buddhabrot)
+      if (complex_fractal_plane(app))
+        ImGui::TextWrapped(
+            "%s. Shift-click a parameter to open its initial-state plane. Selected c = %.5g %+.5gi.",
+            dynsys::bridge::name(app.bridge_family), app.slice_re, app.slice_im);
+      else if (app.fractal_mode == AppState::FractalMode::ParameterSpace && app.params.size() == 1)
+        ImGui::Text("Horizontal: %s   Vertical: initial %s", app.params[0].name.c_str(),
+                    app.state_names[0].c_str());
+      else if (app.fractal_mode == AppState::FractalMode::Buddhabrot)
         ImGui::TextWrapped("Buddhabrot: accumulates the orbits of ESCAPING points into a density "
                            "map. It builds up and sharpens the longer you leave it. Best on the "
                            "complex-quadratic (Mandelbrot) system.");
@@ -9738,32 +10009,86 @@ void draw_gui(AppState &app) {
       ImGui::TextWrapped("Mandelbrot = which parameter values keep the start orbit bounded. "
                          "Filled Julia set = initial points with bounded orbits for the selected polynomial. "
                          "The Julia set is the boundary of the filled set for the polynomial families.");
-      if (app.fractal_mode == AppState::FractalMode::ParameterSpace && app.params.size() >= 1) {
+      if (!complex_fractal_plane(app) && app.fractal_mode == AppState::FractalMode::ParameterSpace &&
+          app.params.size() >= 1) {
         if (ImGui::BeginCombo("re axis = param", app.params[std::min((size_t)app.fractal_param_cx_index, app.params.size()-1)].name.c_str())) {
           for (int i = 0; i < (int)app.params.size(); ++i)
-            if (ImGui::Selectable(app.params[i].name.c_str(), i == app.fractal_param_cx_index)) { app.fractal_param_cx_index = i; app.fractal_dirty = true; }
+            if (ImGui::Selectable(app.params[i].name.c_str(), i == app.fractal_param_cx_index)) {
+              if (i == app.fractal_param_cy_index)
+                app.fractal_param_cy_index = app.fractal_param_cx_index;
+              app.fractal_param_cx_index = i;
+              app.fractal_dirty = true;
+            }
           ImGui::EndCombo();
         }
         if (app.params.size() >= 2 && ImGui::BeginCombo("im axis = param", app.params[std::min((size_t)app.fractal_param_cy_index, app.params.size()-1)].name.c_str())) {
           for (int i = 0; i < (int)app.params.size(); ++i)
-            if (ImGui::Selectable(app.params[i].name.c_str(), i == app.fractal_param_cy_index)) { app.fractal_param_cy_index = i; app.fractal_dirty = true; }
+            if (ImGui::Selectable(app.params[i].name.c_str(), i == app.fractal_param_cy_index)) {
+              if (i == app.fractal_param_cx_index)
+                app.fractal_param_cx_index = app.fractal_param_cy_index;
+              app.fractal_param_cy_index = i;
+              app.fractal_dirty = true;
+            }
           ImGui::EndCombo();
         }
-        if (app.params.size() >= 2 && app.fractal_param_cx_index == app.fractal_param_cy_index)
-          ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                             "both axes are the same parameter — the image collapses to a diagonal; pick two different parameters.");
       }
       if (ImGui::SliderInt("max iterations", &app.fractal_max_iter, 20, 2000)) app.fractal_dirty = true;
-      if (ImGui::InputDouble("escape radius", &app.fractal_escape_r, 0.5, 1.0, "%.3g")) app.fractal_dirty = true;
-      if (ImGui::Checkbox("smooth coloring", &app.fractal_smooth)) app.fractal_dirty = true;
-      if (ImGui::Button("Reset view")) {
-        app.fractal_xmin = -2.5; app.fractal_xmax = 1.0;
-        app.fractal_ymin = -1.5; app.fractal_ymax = 1.5;
+      if (!complex_fractal_plane(app) && app.fractal_mode != AppState::FractalMode::Buddhabrot &&
+          ImGui::Checkbox("Allow convergence beyond escape radius", &app.fractal_convergence))
+        app.fractal_dirty = true;
+      if (!complex_fractal_plane(app) &&
+          (!app.fractal_convergence || app.fractal_mode == AppState::FractalMode::Buddhabrot) &&
+          ImGui::InputDouble("escape radius", &app.fractal_escape_r, 0.5, 1.0, "%.3g")) {
+        app.fractal_escape_r =
+            std::isfinite(app.fractal_escape_r) ? std::clamp(app.fractal_escape_r, 1.01, 1e12) : 4.;
         app.fractal_dirty = true;
       }
+      if (ImGui::Checkbox("smooth coloring", &app.fractal_smooth))
+        app.fractal_dirty = true;
+      ImGui::Checkbox("Vertical axis increases down", &app.fractal_axis_down);
+      if (ImGui::Button("Reset view"))
+        frame_fractal(app);
       ImGui::SameLine();
       if (ImGui::Button("Recompute")) app.fractal_dirty = true;
       ImGui::TextDisabled("Tip: load the 'Complex quadratic' preset for the classic Mandelbrot/Julia.");
+    }
+  }
+
+  if (app.active_view == AppState::ActiveView::FamilyPlanes ||
+      (app.active_view == AppState::ActiveView::Scene3DBridge &&
+       app.bridge_mode == AppState::BridgeMode::ProjectionSolid && app.julia_stack)) {
+    if (app.active_view == AppState::ActiveView::FamilyPlanes) {
+      if (app.slice_im != 0)
+        ImGui::BeginDisabled();
+      ImGui::Checkbox("Real fixed-point branches", &app.family_fixed_points);
+      ImGui::Checkbox("Compare real basins", &app.compare_real_basins);
+      if (app.compare_real_basins) {
+        bool changed = ImGui::SliderInt("Starts per parameter", &app.basin_probe_seeds, 8, 64);
+        changed |= ImGui::InputDouble("Seed interval +/-", &app.basin_probe_radius, .25, .5, "%.3g");
+        if (changed) {
+          app.basin_probe_radius = std::clamp(app.basin_probe_radius, .01, 20.);
+          app.real_basins.clear();
+        }
+      }
+      if (app.slice_im != 0)
+        ImGui::EndDisabled();
+      ImGui::TextWrapped(app.slice_im != 0 ? "Choose Real axis to inspect real fixed points."
+                                           : "Solid green: attracting. Dashed orange: neutral or repelling.");
+    }
+    if (ImGui::CollapsingHeader("Orbit sampling")) {
+      bool changed = ImGui::SliderInt("Parameter samples", &app.family_columns, 64, 1600);
+      changed |= ImGui::SliderInt("Transient steps", &app.family_discard, 0, 2000);
+      changed |= ImGui::SliderInt("Retained steps", &app.family_keep, 1, 128);
+      if (changed) {
+        app.tail_im = NAN;
+        app.bridge_built = false;
+        app.real_basins.clear();
+        app.family_export_status.clear();
+      }
+      ImGui::InputText("Orbit CSV path", app.export_path, sizeof(app.export_path));
+      if (ImGui::Button("Export visible orbit cut"))
+        export_family_row(app);
+      ImGui::TextWrapped("%s", app.family_export_status.c_str());
     }
   }
 
@@ -9880,6 +10205,15 @@ void draw_gui(AppState &app) {
         changed |= ImGui::SliderInt("attractor points/slice", &app.bridge_bif_keep, 20, 400);
       if (app.bridge_mode!=AppState::BridgeMode::ProjectionSolid)
         changed |= ImGui::SliderFloat("bifurcation height", &app.bridge_height, 5.0f, 40.0f, "%.1f");
+      ImGui::Checkbox("Superimpose bifurcation cut", &app.highlight_cut);
+      if (app.highlight_cut) {
+        ImGui::Checkbox("Show cut alone", &app.isolate_cut);
+        const char *section = app.bridge_mode == AppState::BridgeMode::Classic ? "Logistic cascade"
+                              : app.bridge_mode == AppState::BridgeMode::ProjectionSolid
+                                  ? (app.julia_stack ? "Orbit on selected Julia row" : "Real parameter orbit")
+                                  : (app.state_stack ? "Selected attractor" : "Middle parameter slice");
+        ImGui::TextWrapped("%s (%zu samples)", section, app.cut_indices.size());
+      }
       if (ImGui::Button("Rebuild bridge") || changed) app.bridge_built = false;
       ImGui::TextDisabled("%d points. drag to rotate, wheel to zoom.", app.bridge_point_count);
     }
@@ -11286,13 +11620,14 @@ int run_shot(int argc, char **argv) {
     if (fractalmode_q == "buddhabrot" || fractalmode_q == "buddha") app.fractal_mode = AppState::FractalMode::Buddhabrot;
     else if (fractalmode_q == "state" || fractalmode_q == "julia") app.fractal_mode = AppState::FractalMode::StateSpace;
     else app.fractal_mode = AppState::FractalMode::ParameterSpace;
-    /* frame on the preset window, then mark init done so entry won't reset mode */
-    if (app.home_view_set) {
-      app.fractal_xmin = app.home_x_min; app.fractal_xmax = app.home_x_max;
-      app.fractal_ymin = app.home_y_min; app.fractal_ymax = app.home_y_max;
+    if (app.fractal_mode == AppState::FractalMode::Buddhabrot &&
+        (app.state_names.size() < 2 || app.params.size() < 2)) {
+      std::fprintf(stderr, "Trajectory density requires a 2D map and two parameters.\n");
+      return EXIT_FAILURE;
     }
-    app.fractal_view_init = true;
-    app.fractal_dirty = true;
+    if (app.params.empty())
+      app.fractal_mode = AppState::FractalMode::StateSpace;
+    frame_fractal(app);
   }
   else if (pick("bridge")) app.active_view = AppState::ActiveView::Scene3DBridge;
   else if (pick("basins")) app.active_view = AppState::ActiveView::Basins;
@@ -11483,6 +11818,8 @@ int main(int argc, char **argv) {
   if (app.scan_tex) glDeleteTextures(1, &app.scan_tex);
   if (app.ifs_tex) glDeleteTextures(1, &app.ifs_tex);
   if (app.ifs_arena_init) { arena_destroy(&app.ifs_arena); app.ifs_arena_init = false; }
+  if (app.cut_elements)
+    glDeleteBuffers(1, &app.cut_elements);
   if (app.bridge_vbo) glDeleteBuffers(1, &app.bridge_vbo);
   if (app.bridge_cbo) glDeleteBuffers(1, &app.bridge_cbo);
   if (app.bridge_vao) glDeleteVertexArrays(1, &app.bridge_vao);

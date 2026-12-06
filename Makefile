@@ -971,3 +971,11 @@ test-map-branch: $(BUILD_DIR)/map_branch_smoke$(EXEEXT)
 
 $(BUILD_DIR)/map_branch_smoke$(EXEEXT): test/map_branch_smoke.cpp src/fixed_point.h $(TEST_OBJ_DIR)/src/analysis.o
 	$(CXX) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) -I$(SRC_DIR) $< $(TEST_OBJ_DIR)/src/analysis.o -o $@ -lm
+
+# Uses the native application's renderer but does not open a window.
+.PHONY: test-fractal-renderer
+test-fractal-renderer: $(BUILD_DIR)/fractal_renderer$(EXEEXT)
+	./$<
+
+$(BUILD_DIR)/fractal_renderer$(EXEEXT): test/fractal_renderer.cpp $(SRC_DIR)/dynsys.cpp $(filter-out $(CXX_OBJ_DIR)/src/dynsys.o,$(OBJS)) $(DSA_DEPS) $(TPCAS_STAMP) $(wildcard $(SRC_DIR)/*.h)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ $< $(filter-out $(CXX_OBJ_DIR)/src/dynsys.o,$(OBJS)) $(LDLIBS)
