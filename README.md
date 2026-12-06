@@ -157,6 +157,26 @@ accumulation** holds the picture for inspection, and **Restart accumulation**
 replays the deterministic sample stream. Changing the displayed bounds
 starts a histogram in the new coordinates.
 
+### Julia and bridge views
+
+In **family**, select a parameter in the left plane, then choose **Julia only**
+in the toolbar to use the main plot for its dynamical plane. **Linked planes**
+returns to the same selection and zoom. The controls stay against the left
+edge as you resize the application.
+
+**3D bridge → side-by-side** places the loaded family's parameter plane and
+its late real critical orbit on two faces sharing Re(c). For Logistic, the
+heights use the logistic state coordinate. Sine uses its own complex sine
+iteration and finite cutoff. **Current system** sweeps the compiled map or
+flow over its declared parameter range. Its optional floor for maps uses
+initial states for depth, or the second parameter when one is selected.
+
+In **fractal**, uncheck **Complex family plane** on Sine to explore the real
+map. All real starts stay bounded for the preset's parameter range. **Shade
+bounded orbits by late mean of first state** colors the mean of the last 16
+available iterates, which reveals differences within that bounded region.
+Turn it off to inspect escape alone.
+
 ## Build
 
 The Nix flake provides Dear ImGui, GLEW, GLFW, cglm, OpenGL/X libraries,

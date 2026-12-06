@@ -51,7 +51,31 @@ int main() {
   frame_fractal(app);
   compute_fractal_image(app, 61, 43, pixels);
   check(!app.fractal_uniform, "Real parameter/seed portrait is uniform");
+  load_model(app, "Sine map");
+  check(app.bif_start == 0 && app.bif_end == 1, "Sine inherited the logistic range");
+  app.use_complex_extension = false;
+  frame_fractal(app);
+  app.color_bounded_orbits = false;
+  compute_fractal_image(app, 61, 43, pixels);
+  check(app.fractal_uniform, "Sine orbit should be bounded throughout this real sweep");
+  app.color_bounded_orbits = true;
+  compute_fractal_image(app, 61, 43, pixels);
+  check(std::set<uint32_t>(pixels.begin(), pixels.end()).size() > 15, "Sine late means are missing");
+  app.use_complex_extension = true;
+  app.bridge_mode = AppState::BridgeMode::Classic;
+  load_model(app, "Cubic map");
+  check(app.bridge_mode == AppState::BridgeMode::Classic && app.bridge_family == Family::OddCubic,
+        "Side-by-side lost the family when switching presets");
+  load_model(app, "Newton fractal");
+  check(!view_valid(app, AppState::ActiveView::Scene3DBridge), "Empty bridge offered for a parameterless map");
   load_model(app, "Mandelbrot/Julia");
+  auto live_params = app.param_values;
+  app.fractal_param_cx_index = 1;
+  app.fractal_param_cy_index = 0;
+  check(open_selected_julia(app, .25, -1) && app.julia_only &&
+            app.active_view == AppState::ActiveView::FamilyPlanes && app.slice_re == -1 && app.slice_im == .25 &&
+            app.param_values == live_params, "Selected Julia opened at the wrong parameter or changed the model");
+  app.slice_im = 0;
   app.family_columns = 3;
   app.family_discard = 12;
   app.family_keep = 4;
